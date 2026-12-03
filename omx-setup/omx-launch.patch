@@ -1,0 +1,88 @@
+diff --git a/open_manipulator_bringup/launch/omx_ai.launch.py b/open_manipulator_bringup/launch/omx_ai.launch.py
+index 6106d89..0ec7856 100644
+--- a/open_manipulator_bringup/launch/omx_ai.launch.py
++++ b/open_manipulator_bringup/launch/omx_ai.launch.py
+@@ -19,11 +19,13 @@
+ """Launch file for AI teleoperation of OMX L for leader, OMX F for follower."""
+ 
+ from launch import LaunchDescription
++from launch.actions import DeclareLaunchArgument
+ from launch.actions import ExecuteProcess
+ from launch.actions import LogInfo
+ from launch.actions import RegisterEventHandler
+ from launch.event_handlers import OnProcessExit
+ from launch.event_handlers import OnProcessStart
++from launch.substitutions import LaunchConfiguration
+ from launch.substitutions import PathJoinSubstitution
+ from launch_ros.actions import Node
+ from launch_ros.substitutions import FindPackageShare
+@@ -38,6 +40,7 @@ def generate_launch_description():
+             'launch',
+             'open_manipulator_bringup',
+             'omx_f_follower_ai.launch.py',
++            ['port_name:=', LaunchConfiguration('follower_port')],
+         ],
+         output='screen',
+     )
+@@ -64,12 +67,28 @@ def generate_launch_description():
+             'launch',
+             'open_manipulator_bringup',
+             'omx_l_leader_ai.launch.py',
++            ['port_name:=', LaunchConfiguration('leader_port')],
+         ],
+         output='screen',
+-        shell=True,
+     )
+ 
+     return LaunchDescription([
++        DeclareLaunchArgument(
++            'follower_port',
++            default_value=(
++                '/dev/serial/by-id/'
++                'usb-ROBOTIS_OpenRB-150_200FF3E250323952582E3120FF050820-if00'
++            ),
++            description='Serial port for the OMX-F follower.',
++        ),
++        DeclareLaunchArgument(
++            'leader_port',
++            default_value=(
++                '/dev/serial/by-id/'
++                'usb-ROBOTIS_OpenRB-150_DF82503150323952582E3120FF052243-if00'
++            ),
++            description='Serial port for the OMX-L leader.',
++        ),
+         LogInfo(msg='Starting omx_f_follower_ai.launch.py...'),
+         start_follower,
+         # Step 2: Ensure joint_trajectory_executor starts after start_follower
+diff --git a/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py b/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
+index 425baab..07dbfd5 100644
+--- a/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
++++ b/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
+@@ -68,7 +68,10 @@ def generate_launch_description():
+         ),
+         DeclareLaunchArgument(
+             'port_name',
+-            default_value='/dev/ttyACM0',
++            default_value=(
++                '/dev/serial/by-id/'
++                'usb-ROBOTIS_OpenRB-150_200FF3E250323952582E3120FF050820-if00'
++            ),
+             description='Port name for the hardware interface',
+         ),
+     ]
+diff --git a/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py b/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
+index 41f0851..bdbf26f 100644
+--- a/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
++++ b/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
+@@ -57,7 +57,10 @@ def generate_launch_description():
+         ),
+         DeclareLaunchArgument(
+             'port_name',
+-            default_value='/dev/ttyACM2',
++            default_value=(
++                '/dev/serial/by-id/'
++                'usb-ROBOTIS_OpenRB-150_DF82503150323952582E3120FF052243-if00'
++            ),
+             description='Port name for hardware connection.',
+         ),
+         DeclareLaunchArgument(
