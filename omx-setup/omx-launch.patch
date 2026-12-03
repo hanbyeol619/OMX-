@@ -1,8 +1,8 @@
 diff --git a/open_manipulator_bringup/launch/omx_ai.launch.py b/open_manipulator_bringup/launch/omx_ai.launch.py
-index 6106d89..0ec7856 100644
+index 6106d89..310efba 100644
 --- a/open_manipulator_bringup/launch/omx_ai.launch.py
 +++ b/open_manipulator_bringup/launch/omx_ai.launch.py
-@@ -19,11 +19,13 @@
+@@ -19,16 +19,45 @@
  """Launch file for AI teleoperation of OMX L for leader, OMX F for follower."""
  
  from launch import LaunchDescription
@@ -10,13 +10,45 @@ index 6106d89..0ec7856 100644
  from launch.actions import ExecuteProcess
  from launch.actions import LogInfo
  from launch.actions import RegisterEventHandler
++from launch.conditions import IfCondition
  from launch.event_handlers import OnProcessExit
  from launch.event_handlers import OnProcessStart
 +from launch.substitutions import LaunchConfiguration
  from launch.substitutions import PathJoinSubstitution
  from launch_ros.actions import Node
  from launch_ros.substitutions import FindPackageShare
-@@ -38,6 +40,7 @@ def generate_launch_description():
+ 
+ 
++PHYSICAL_AI_SERVER_COMMAND = """
++pid_file="/tmp/omx-physical-ai-server-$$.pid"
++stop_server() {
++    docker exec physical_ai_server bash -c '
++        if read -r pid < "$1"; then
++            kill -INT "$pid"
++        fi
++    ' bash "$pid_file" 2>/dev/null || true
++    wait "$server_client"
++}
++
++docker exec physical_ai_server bash --norc -c '
++    printf "%s\\n" "$$" > "$1" &&
++    source /opt/ros/jazzy/setup.bash &&
++    source /root/ros2_ws/install/setup.bash &&
++    exec ros2 launch physical_ai_server physical_ai_server_bringup.launch.py
++' bash "$pid_file" &
++server_client=$!
++trap stop_server INT TERM
++wait "$server_client"
++status=$?
++docker exec physical_ai_server rm -f "$pid_file"
++exit "$status"
++"""
++
++
+ def generate_launch_description():
+     """Generate launch description for AI teleoperation."""
+     # Step 1: Start follower launch file
+@@ -38,6 +67,7 @@ def generate_launch_description():
              'launch',
              'open_manipulator_bringup',
              'omx_f_follower_ai.launch.py',
@@ -24,7 +56,7 @@ index 6106d89..0ec7856 100644
          ],
          output='screen',
      )
-@@ -64,12 +67,28 @@ def generate_launch_description():
+@@ -64,12 +94,59 @@ def generate_launch_description():
              'launch',
              'open_manipulator_bringup',
              'omx_l_leader_ai.launch.py',
@@ -32,9 +64,40 @@ index 6106d89..0ec7856 100644
          ],
          output='screen',
 -        shell=True,
++    )
++
++    # Keep each camera's launch arguments isolated.
++    recording_tools = IfCondition(LaunchConfiguration('start_recording_tools'))
++    camera_processes = [
++        ExecuteProcess(
++            cmd=[
++                'ros2', 'launch', 'open_manipulator_bringup', 'camera_usb_cam.launch.py',
++                f'name:={camera_name}',
++                ['video_device:=', LaunchConfiguration(f'{camera_name}_device')],
++            ],
++            condition=recording_tools,
++            output='screen',
++        )
++        for camera_name in ('camera1', 'camera2')
++    ]
++    physical_ai_server = ExecuteProcess(
++        cmd=['bash', '-c', PHYSICAL_AI_SERVER_COMMAND],
++        condition=recording_tools,
++        output='screen',
      )
  
      return LaunchDescription([
++        DeclareLaunchArgument(
++            'start_recording_tools',
++            default_value='true',
++            description='Start the Physical AI server and both recording cameras.',
++        ),
++        DeclareLaunchArgument(
++            'camera1_device', default_value='/dev/video4', description='Camera 1 video device.',
++        ),
++        DeclareLaunchArgument(
++            'camera2_device', default_value='/dev/video2', description='Camera 2 video device.',
++        ),
 +        DeclareLaunchArgument(
 +            'follower_port',
 +            default_value=(
@@ -54,6 +117,13 @@ index 6106d89..0ec7856 100644
          LogInfo(msg='Starting omx_f_follower_ai.launch.py...'),
          start_follower,
          # Step 2: Ensure joint_trajectory_executor starts after start_follower
+@@ -102,4 +179,6 @@ def generate_launch_description():
+                 ],
+             )
+         ),
++        *camera_processes,
++        physical_ai_server,
+     ])
 diff --git a/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py b/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
 index 425baab..07dbfd5 100644
 --- a/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py

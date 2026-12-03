@@ -1,0 +1,13 @@
+diff --git a/docker/docker-compose.yml b/docker/docker-compose.yml
+index 6c01820..10ac03b 100644
+--- a/docker/docker-compose.yml
++++ b/docker/docker-compose.yml
+@@ -22,6 +22,8 @@ services:
+     environment:
+       - DISPLAY=${DISPLAY}
+       - QT_X11_NO_MITSHM=1
++      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
++      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-3}
+     volumes:
+       - /dev:/dev
+       - ./workspace:/workspace
