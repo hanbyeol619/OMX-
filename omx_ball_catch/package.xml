@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>omx_ball_catch</name>
+  <version>0.1.0</version>
+  <description>Recording preparation for OMX ball-catching demonstrations.</description>
+  <maintainer email="maintainer@example.invalid">jun</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>open_manipulator_bringup</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>trajectory_msgs</exec_depend>
+  <exec_depend>usb_cam</exec_depend>
+  <exec_depend>compressed_image_transport</exec_depend>
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

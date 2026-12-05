@@ -1,0 +1,229 @@
+diff --git a/open_manipulator_bringup/launch/omx_ai.launch.py b/open_manipulator_bringup/launch/omx_ai.launch.py
+index 6106d89..835463b 100644
+--- a/open_manipulator_bringup/launch/omx_ai.launch.py
++++ b/open_manipulator_bringup/launch/omx_ai.launch.py
+@@ -18,29 +18,70 @@
+ 
+ """Launch file for AI teleoperation of OMX L for leader, OMX F for follower."""
+ 
++import grp
++import os
++import pwd
++import shlex
++import shutil
++import subprocess
++
+ from launch import LaunchDescription
++from launch.actions import DeclareLaunchArgument
++from launch.actions import EmitEvent
+ from launch.actions import ExecuteProcess
+ from launch.actions import LogInfo
++from launch.actions import OpaqueFunction
+ from launch.actions import RegisterEventHandler
+ from launch.event_handlers import OnProcessExit
+ from launch.event_handlers import OnProcessStart
++from launch.events import Shutdown
++from launch.substitutions import LaunchConfiguration
+ from launch.substitutions import PathJoinSubstitution
+ from launch_ros.actions import Node
+ from launch_ros.substitutions import FindPackageShare
+ 
+ 
+-def generate_launch_description():
+-    """Generate launch description for AI teleoperation."""
+-    # Step 1: Start follower launch file
+-    start_follower = ExecuteProcess(
+-        cmd=[
+-            'ros2',
+-            'launch',
+-            'open_manipulator_bringup',
+-            'omx_f_follower_ai.launch.py',
+-        ],
+-        output='screen',
+-    )
++def start_teleoperation(context):
++    """Check both serial ports before starting any robot processes."""
++    follower_port = LaunchConfiguration('follower_port').perform(context)
++    leader_port = LaunchConfiguration('leader_port').perform(context)
++    ports = (follower_port, leader_port)
++    for port in ports:
++        if not os.path.exists(port):
++            raise RuntimeError(f'OMX serial port not found: {port}')
++
++    group_command = None
++    if not all(os.access(port, os.R_OK | os.W_OK) for port in ports):
++        user = pwd.getpwuid(os.getuid())
++        group_command = shutil.which('sg')
++        dialout = grp.getgrnam('dialout').gr_gid
++        if group_command is None or dialout not in os.getgrouplist(user.pw_name, user.pw_gid):
++            raise RuntimeError(f'OMX serial ports require dialout access for {user.pw_name}.')
++
++        check = ' && '.join(
++            f'test -r {shlex.quote(port)} && test -w {shlex.quote(port)}' for port in ports
++        )
++        result = subprocess.run(
++            [group_command, 'dialout', '-c', check],
++            stdin=subprocess.DEVNULL,
++            timeout=5,
++            check=False,
++        )
++        if result.returncode:
++            raise RuntimeError('OMX serial ports are inaccessible through dialout.')
++
++    def robot_process(launch_file, port):
++        command = [
++            'ros2', 'launch', 'open_manipulator_bringup', launch_file, f'port_name:={port}',
++        ]
++        if group_command:
++            # The setuid sg executable strips LD_LIBRARY_PATH from its environment.
++            library_path = shlex.quote(os.environ.get('LD_LIBRARY_PATH', ''))
++            shell_command = f'export LD_LIBRARY_PATH={library_path}; exec {shlex.join(command)}'
++            command = [group_command, 'dialout', '-c', shell_command]
++        return ExecuteProcess(cmd=command, output='screen')
++
++    start_follower = robot_process('omx_f_follower_ai.launch.py', follower_port)
+ 
+     # Step 2: Run the joint trajectory executor for the follower
+     trajectory_params_file = PathJoinSubstitution([
+@@ -57,21 +98,40 @@ def generate_launch_description():
+         output='screen',
+     )
+ 
+-    # Step 3: Start leader launch file
+-    start_leader = ExecuteProcess(
+-        cmd=[
+-            'ros2',
+-            'launch',
+-            'open_manipulator_bringup',
+-            'omx_l_leader_ai.launch.py',
+-        ],
+-        output='screen',
+-        shell=True,
+-    )
++    start_leader = robot_process('omx_l_leader_ai.launch.py', leader_port)
+ 
+-    return LaunchDescription([
+-        LogInfo(msg='Starting omx_f_follower_ai.launch.py...'),
+-        start_follower,
++    recording_processes = []
++    if LaunchConfiguration('start_recording_tools').perform(context).lower() == 'true':
++        for camera_name in ('camera1', 'camera2'):
++            device = LaunchConfiguration(f'{camera_name}_device').perform(context)
++            if device:
++                recording_processes.append(ExecuteProcess(
++                    cmd=[
++                        'ros2', 'launch', 'open_manipulator_bringup',
++                        'camera_usb_cam.launch.py',
++                        f'name:={camera_name}', f'video_device:={device}',
++                    ],
++                    output='screen',
++                ))
++        recording_processes.append(ExecuteProcess(
++            cmd=[os.path.expanduser('~/physical_ai_tools/docker/start_omx_manager.sh')],
++            output='screen',
++        ))
++
++    def start_leader_after_homing(event, context):
++        if context.is_shutdown:
++            return []
++        if event.returncode:
++            return [EmitEvent(event=Shutdown(reason='OMX-F homing failed.'))]
++        return [LogInfo(msg='Starting omx_l_leader_ai.launch.py...'), start_leader]
++
++    return [
++        RegisterEventHandler(
++            OnProcessExit(
++                target_action=start_follower,
++                on_exit=[EmitEvent(event=Shutdown(reason='OMX-F bringup exited.'))],
++            )
++        ),
+         # Step 2: Ensure joint_trajectory_executor starts after start_follower
+         RegisterEventHandler(
+             OnProcessStart(
+@@ -91,15 +151,45 @@ def generate_launch_description():
+         RegisterEventHandler(
+             OnProcessExit(
+                 target_action=joint_trajectory_executor,
+-                on_exit=[
+-                    LogInfo(
+-                        msg=(
+-                            '✅ joint_trajectory_executor has completed. '
+-                            'Starting omx_l_leader_ai.launch.py...'
+-                        )
+-                    ),
+-                    start_leader,
+-                ],
++                on_exit=start_leader_after_homing,
+             )
+         ),
++        LogInfo(msg='Starting omx_f_follower_ai.launch.py...'),
++        start_follower,
++        *recording_processes,
++    ]
++
++
++def generate_launch_description():
++    """Generate launch description for AI teleoperation."""
++    return LaunchDescription([
++        DeclareLaunchArgument(
++            'start_recording_tools',
++            default_value='true',
++            description='Start the recording cameras, Physical AI server, and manager browser.',
++        ),
++        DeclareLaunchArgument(
++            'camera1_device', default_value='/dev/video2', description='Camera 1 video device.',
++        ),
++        DeclareLaunchArgument(
++            'camera2_device', default_value='',
++            description='Optional camera 2 video device. Empty disables camera 2.',
++        ),
++        DeclareLaunchArgument(
++            'follower_port',
++            default_value=(
++                '/dev/serial/by-id/'
++                'usb-ROBOTIS_OpenRB-150_200FF3E250323952582E3120FF050820-if00'
++            ),
++            description='Serial port for the OMX-F follower.',
++        ),
++        DeclareLaunchArgument(
++            'leader_port',
++            default_value=(
++                '/dev/serial/by-id/'
++                'usb-ROBOTIS_OpenRB-150_DF82503150323952582E3120FF052243-if00'
++            ),
++            description='Serial port for the OMX-L leader.',
++        ),
++        OpaqueFunction(function=start_teleoperation),
+     ])
+diff --git a/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py b/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
+index 425baab..07dbfd5 100644
+--- a/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
++++ b/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
+@@ -68,7 +68,10 @@ def generate_launch_description():
+         ),
+         DeclareLaunchArgument(
+             'port_name',
+-            default_value='/dev/ttyACM0',
++            default_value=(
++                '/dev/serial/by-id/'
++                'usb-ROBOTIS_OpenRB-150_200FF3E250323952582E3120FF050820-if00'
++            ),
+             description='Port name for the hardware interface',
+         ),
+     ]
+diff --git a/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py b/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
+index 41f0851..bdbf26f 100644
+--- a/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
++++ b/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
+@@ -57,7 +57,10 @@ def generate_launch_description():
+         ),
+         DeclareLaunchArgument(
+             'port_name',
+-            default_value='/dev/ttyACM2',
++            default_value=(
++                '/dev/serial/by-id/'
++                'usb-ROBOTIS_OpenRB-150_DF82503150323952582E3120FF052243-if00'
++            ),
+             description='Port name for hardware connection.',
+         ),
+         DeclareLaunchArgument(

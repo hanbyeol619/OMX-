@@ -1,0 +1,89 @@
+diff --git a/docker/docker-compose.yml b/docker/docker-compose.yml
+index 6c01820..455063b 100644
+--- a/docker/docker-compose.yml
++++ b/docker/docker-compose.yml
+@@ -22,6 +22,9 @@ services:
+     environment:
+       - DISPLAY=${DISPLAY}
+       - QT_X11_NO_MITSHM=1
++      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
++      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-3}
++      - FASTDDS_BUILTIN_TRANSPORTS=UDPv4
+     volumes:
+       - /dev:/dev
+       - ./workspace:/workspace
+diff --git a/docker/start_omx_manager.sh b/docker/start_omx_manager.sh
+new file mode 100755
+index 0000000..44451fc
+--- /dev/null
++++ b/docker/start_omx_manager.sh
+@@ -0,0 +1,69 @@
++#!/usr/bin/env bash
++set -u
++
++cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
++manager_url=http://localhost/
++container=physical_ai_server
++pid_file="/tmp/omx-physical-ai-server-$$.pid"
++server_client=
++browser_wait_pid=
++
++open_manager() {
++    xdg-open "$manager_url" ||
++        printf 'Open Physical AI Manager at %s\n' "$manager_url" >&2
++}
++
++rosbridge_listening() {
++    ( : </dev/tcp/localhost/9090 ) 2>/dev/null
++}
++
++open_manager_when_ready() {
++    for ((attempt = 0; attempt < 30; attempt++)); do
++        if curl --fail --silent --max-time 1 --output /dev/null "$manager_url" &&
++            rosbridge_listening; then
++            open_manager
++            return
++        fi
++        sleep 1
++    done
++    printf 'Physical AI Manager did not become ready. Check the server output and try %s\n' \
++        "$manager_url" >&2
++}
++
++stop_server() {
++    if [[ -n "$browser_wait_pid" ]]; then
++        kill "$browser_wait_pid" 2>/dev/null || true
++    fi
++    if [[ -n "$server_client" ]]; then
++        docker exec "$container" bash -c '
++            if read -r pid < "$1"; then
++                kill -INT "$pid" 2>/dev/null || true
++                rm -f "$1"
++            fi
++        ' bash "$pid_file" 2>/dev/null || true
++    fi
++}
++
++docker compose up -d physical_ai_manager physical_ai_server || exit 1
++
++if rosbridge_listening; then
++    printf '%s\n' 'Port 9090 is already listening. Opening the existing Physical AI Manager.'
++    open_manager
++    exit
++fi
++
++trap stop_server EXIT
++trap 'exit 130' INT
++trap 'exit 143' TERM
++
++docker exec "$container" bash --norc -c '
++    printf "%s\n" "$$" > "$1" &&
++    source /opt/ros/jazzy/setup.bash &&
++    source /root/ros2_ws/install/setup.bash &&
++    exec ros2 launch physical_ai_server physical_ai_server_bringup.launch.py
++' bash "$pid_file" &
++server_client=$!
++
++open_manager_when_ready &
++browser_wait_pid=$!
++wait "$server_client"
