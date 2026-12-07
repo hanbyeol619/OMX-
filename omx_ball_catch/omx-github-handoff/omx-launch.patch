@@ -39,10 +39,10 @@ index 03fd438..ef9fe4b 100644
              ],
              output='both',
 diff --git a/open_manipulator_bringup/launch/omx_ai.launch.py b/open_manipulator_bringup/launch/omx_ai.launch.py
-index 6106d89..11da5aa 100644
+index 6106d89..a05872e 100644
 --- a/open_manipulator_bringup/launch/omx_ai.launch.py
 +++ b/open_manipulator_bringup/launch/omx_ai.launch.py
-@@ -18,29 +18,71 @@
+@@ -18,29 +18,73 @@
  
  """Launch file for AI teleoperation of OMX L for leader, OMX F for follower."""
  
@@ -111,9 +111,10 @@ index 6106d89..11da5aa 100644
 +        if result.returncode:
 +            raise RuntimeError('OMX serial ports are inaccessible through dialout.')
 +
-+    def robot_process(launch_file, port):
++    def robot_process(launch_file, port, *launch_args):
 +        command = [
 +            'ros2', 'launch', 'open_manipulator_bringup', launch_file, f'port_name:={port}',
++            *launch_args,
 +        ]
 +        if group_command:
 +            # The setuid sg executable strips LD_LIBRARY_PATH from its environment.
@@ -122,11 +123,29 @@ index 6106d89..11da5aa 100644
 +            command = [group_command, 'dialout', '-c', shell_command]
 +        return ExecuteProcess(cmd=command, output='screen')
 +
-+    start_follower = robot_process('omx_f_follower_ai.launch.py', follower_port)
++    # The parent launch owns homing, so the follower must not start a second executor.
++    start_follower = robot_process('omx_f_follower_ai.launch.py', follower_port, 'init_position:=false')
  
      # Step 2: Run the joint trajectory executor for the follower
      trajectory_params_file = PathJoinSubstitution([
-@@ -57,21 +99,48 @@ def generate_launch_description():
+@@ -50,28 +94,68 @@ def generate_launch_description():
+         'initial_positions.yaml',
+     ])
+ 
++    trajectory_parameters = [trajectory_params_file]
++    if LaunchConfiguration('raised_test_home').perform(context).lower() == 'true':
++        # Leave the gripper inside its allowed range after homing.
++        trajectory_parameters.append({
++            'step_names': ['step1'],
++            'step1': [0.0, 0.0, 0.0, 0.0, 0.0, 0.30],
++            'epsilon': 0.05,
++        })
++
+     joint_trajectory_executor = Node(
+         package='open_manipulator_bringup',
+         executable='joint_trajectory_executor',
+-        parameters=[trajectory_params_file],
++        parameters=trajectory_parameters,
          output='screen',
      )
  
@@ -165,10 +184,14 @@ index 6106d89..11da5aa 100644
 +                    arguments=[camera_name, device, *capture_args],
 +                    output='screen',
 +                ))
-+        recording_processes.append(ExecuteProcess(
-+            cmd=[os.path.expanduser('~/physical_ai_tools/docker/start_omx_manager.sh')],
-+            output='screen',
-+        ))
++        if LaunchConfiguration('start_manager').perform(context).lower() == 'true':
++            manager_command = [os.path.expanduser('~/physical_ai_tools/docker/start_omx_manager.sh')]
++            if LaunchConfiguration('start_throw_panel').perform(context).lower() == 'true':
++                manager_command.append('--with-throw')
++            recording_processes.append(ExecuteProcess(
++                cmd=manager_command,
++                output='screen',
++            ))
 +
 +    def start_leader_after_homing(event, context):
 +        if context.is_shutdown:
@@ -189,7 +212,7 @@ index 6106d89..11da5aa 100644
          # Step 2: Ensure joint_trajectory_executor starts after start_follower
          RegisterEventHandler(
              OnProcessStart(
-@@ -91,15 +160,51 @@ def generate_launch_description():
+@@ -91,15 +175,60 @@ def generate_launch_description():
          RegisterEventHandler(
              OnProcessExit(
                  target_action=joint_trajectory_executor,
@@ -222,6 +245,15 @@ index 6106d89..11da5aa 100644
 +            'start_recording_tools',
 +            default_value='true',
 +            description='Start the recording cameras, Physical AI server, and manager browser.',
++        ),
++        DeclareLaunchArgument('start_manager', default_value='true'),
++        DeclareLaunchArgument(
++            'raised_test_home', default_value='false',
++            description='End follower homing at the first step for hardware tests.',
++        ),
++        DeclareLaunchArgument(
++            'start_throw_panel', default_value='false',
++            description='Enable the OMX throw panel alongside the inference backend.',
 +        ),
 +        DeclareLaunchArgument(
 +            'camera1_device', default_value='/dev/video2', description='Camera 1 video device.',
