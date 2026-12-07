@@ -1,17 +1,72 @@
+diff --git a/docker/container.sh b/docker/container.sh
+index dd2e778..394fc4e 100755
+--- a/docker/container.sh
++++ b/docker/container.sh
+@@ -36,8 +36,7 @@ start_container() {
+     print_rmw_zenoh_notice
+     ### rmw_zenoh notice (remove later)
+ 
+-    # Pull the latest images
+-    docker compose -f "${SCRIPT_DIR}/docker-compose.yml" pull
++    docker compose -f "${SCRIPT_DIR}/docker-compose.yml" pull || return 1
+ 
+     # Run docker-compose
+     docker compose -f "${SCRIPT_DIR}/docker-compose.yml" up -d
 diff --git a/docker/docker-compose.yml b/docker/docker-compose.yml
-index 6c01820..455063b 100644
+index 6c01820..5139cb3 100644
 --- a/docker/docker-compose.yml
 +++ b/docker/docker-compose.yml
-@@ -22,6 +22,9 @@ services:
+@@ -22,6 +22,11 @@ services:
      environment:
        - DISPLAY=${DISPLAY}
        - QT_X11_NO_MITSHM=1
 +      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
 +      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-3}
 +      - FASTDDS_BUILTIN_TRANSPORTS=UDPv4
++      - OMX_THROW_ENABLE_HARDWARE=${OMX_THROW_ENABLE_HARDWARE:-0}
++      - OMX_THROW_ENABLE_RELEASE=${OMX_THROW_ENABLE_RELEASE:-0}
      volumes:
        - /dev:/dev
        - ./workspace:/workspace
+diff --git a/physical_ai_manager/nginx.conf b/physical_ai_manager/nginx.conf
+index 8032709..ffe71b9 100644
+--- a/physical_ai_manager/nginx.conf
++++ b/physical_ai_manager/nginx.conf
+@@ -5,7 +5,34 @@ server {
+     root /usr/share/nginx/html;
+     index index.html;
+ 
++    location = /omx-rosbridge {
++        allow 127.0.0.1;
++        allow ::1;
++        deny all;
++        proxy_pass http://127.0.0.1:9090/;
++        proxy_http_version 1.1;
++        proxy_set_header Upgrade $http_upgrade;
++        proxy_set_header Connection "upgrade";
++        proxy_read_timeout 300s;
++    }
++
++    location /omx-bringup/ {
++        allow 127.0.0.1;
++        allow ::1;
++        deny all;
++        proxy_pass http://127.0.0.1:18763/;
++    }
++
++    location /omx-throw/ {
++        allow 127.0.0.1;
++        allow ::1;
++        deny all;
++        try_files $uri $uri/ =404;
++    }
++
+     location / {
+         try_files $uri /index.html;
++        sub_filter_once on;
++        sub_filter '</body>' '<a href="/omx-throw/" style="position:fixed;bottom:20px;right:20px;z-index:10000;background:#155e58;color:white;border-radius:8px;padding:8px 14px;font:600 14px system-ui;text-decoration:none">OMX 투척 제어</a></body>';
+     }
+ }
 diff --git a/physical_ai_server/config/omx_f_config.yaml b/physical_ai_server/config/omx_f_config.yaml
 index b302ad7..694715c 100644
 --- a/physical_ai_server/config/omx_f_config.yaml
@@ -79,21 +134,413 @@ index 096388c..1ef4012 100644
          )
      )
  
+diff --git a/physical_ai_server/package.xml b/physical_ai_server/package.xml
+index b412c1f..ee5c04f 100644
+--- a/physical_ai_server/package.xml
++++ b/physical_ai_server/package.xml
+@@ -17,6 +17,11 @@
+   <depend>message_filters</depend>
+   <depend>cv_bridge</depend>
+   <depend>trajectory_msgs</depend>
++  <exec_depend>builtin_interfaces</exec_depend>
++  <exec_depend>action_msgs</exec_depend>
++  <exec_depend>control_msgs</exec_depend>
++  <exec_depend>rcl_interfaces</exec_depend>
++  <exec_depend>std_srvs</exec_depend>
+   <depend>rosbag_recorder</depend>
+   <exec_depend>web_video_server</exec_depend>
+   <exec_depend>rosbridge_suite</exec_depend>
+diff --git a/physical_ai_server/physical_ai_server/inference/inference_manager.py b/physical_ai_server/physical_ai_server/inference/inference_manager.py
+index c180608..8772e2b 100644
+--- a/physical_ai_server/physical_ai_server/inference/inference_manager.py
++++ b/physical_ai_server/physical_ai_server/inference/inference_manager.py
+@@ -34,6 +34,7 @@ class InferenceManager:
+         self.policy_type = None
+         self.policy_path = None
+         self.policy = None
++        self.unsmoothed_action_indices = []
+ 
+     def validate_policy(self, policy_path: str) -> bool:
+         result_message = ''
+@@ -64,13 +65,36 @@ class InferenceManager:
+ 
+     def load_policy(self):
+         try:
++            self.unsmoothed_action_indices = []
+             policy_cls = self._get_policy_class(self.policy_type)
+             self.policy = policy_cls.from_pretrained(self.policy_path)
++            self._load_action_smoothing()
+             return True
+         except Exception as e:
+             print(f'Failed to load policy from {self.policy_path}: {e}')
+             return False
+ 
++    def _load_action_smoothing(self):
++        path = os.path.join(self.policy_path, 'action_smoothing.json')
++        if not os.path.isfile(path):
++            return
++        settings = read_json_file(path)
++        if not isinstance(settings, dict):
++            raise ValueError(f'Invalid action smoothing settings: {path}')
++        indices = settings.get('unsmoothed_action_indices')
++        if not isinstance(indices, list):
++            raise ValueError('unsmoothed_action_indices must be a list.')
++        if not indices:
++            return
++        if (self.policy_type != 'act' or
++                self.policy.config.temporal_ensemble_coeff is None):
++            raise ValueError('Selective action smoothing requires ACT temporal ensembling.')
++        action_size = self.policy.config.output_features['action'].shape[0]
++        if any(type(index) is not int or not 0 <= index < action_size for index in indices):
++            raise ValueError(f'Action indices must be integers between 0 and {action_size - 1}.')
++        self.unsmoothed_action_indices = indices
++        print(f'ACT temporal ensembling bypasses action indices {indices}', flush=True)
++
+     def clear_policy(self):
+         if hasattr(self, 'policy'):
+             del self.policy
+@@ -89,7 +113,14 @@ class InferenceManager:
+ 
+         observation = self._preprocess(images, state, task_instruction)
+         with torch.inference_mode():
+-            action = self.policy.select_action(observation)
++            if self.unsmoothed_action_indices:
++                actions = self.policy.predict_action_chunk(observation)
++                indices = self.unsmoothed_action_indices
++                current = actions[:, 0, indices].clone()
++                action = self.policy.temporal_ensembler.update(actions).clone()
++                action[:, indices] = current
++            else:
++                action = self.policy.select_action(observation)
+             action = action.squeeze(0).to('cpu').numpy()
+ 
+         return action
+diff --git a/physical_ai_server/physical_ai_server/physical_ai_server.py b/physical_ai_server/physical_ai_server/physical_ai_server.py
+index f05e0cc..2fd926e 100644
+--- a/physical_ai_server/physical_ai_server/physical_ai_server.py
++++ b/physical_ai_server/physical_ai_server/physical_ai_server.py
+@@ -51,6 +51,7 @@ from physical_ai_server.communication.communicator import Communicator
+ from physical_ai_server.data_processing.data_manager import DataManager
+ from physical_ai_server.data_processing.hf_api_worker import HfApiWorker
+ from physical_ai_server.inference.inference_manager import InferenceManager
++from physical_ai_server.inference.omx_waypoint_trajectory import JOINT_NAMES, OmxWaypointTrajectory
+ from physical_ai_server.timer.timer_manager import TimerManager
+ from physical_ai_server.training.training_manager import TrainingManager
+ from physical_ai_server.utils.parameter_utils import (
+@@ -61,6 +62,7 @@ from physical_ai_server.utils.parameter_utils import (
+ 
+ import rclpy
+ from rclpy.node import Node
++from std_srvs.srv import SetBool, Trigger
+ 
+ 
+ class PhysicalAIServer(Node):
+@@ -95,6 +97,12 @@ class PhysicalAIServer(Node):
+         self.training_status_timer = None
+ 
+         self._init_core_components()
++        self.throw_controller = None
++        self.leader_mode = False
++        if os.environ.get('OMX_THROW_ENABLED') == '1':
++            from physical_ai_server.throw_controller import ThrowController
++
++            self.throw_controller = ThrowController(self, self._stop_act_for_throw, lambda: self.on_inference)
+ 
+         self._init_ros_publisher()
+         self._init_ros_service()
+@@ -105,6 +113,9 @@ class PhysicalAIServer(Node):
+ 
+         self.goal_repo_id = None
+ 
++    def _throw_owns_control(self):
++        return self.throw_controller is not None and self.throw_controller.owns_control
++
+     def _init_core_components(self):
+         self.communicator: Optional[Communicator] = None
+         self.data_manager: Optional[DataManager] = None
+@@ -154,6 +165,12 @@ class PhysicalAIServer(Node):
+         for service_name, service_type, callback in service_definitions:
+             self.create_service(service_type, service_name, callback)
+ 
++        if self.throw_controller is not None:
++            self.create_service(SetBool, '/omx_throw/leader_mode', self._set_leader_mode)
++            self.create_service(GetSavedPolicyList, '/omx_throw/act_models', self._list_throw_models)
++            self.create_service(SendCommand, '/omx_throw/start_act', self._start_throw_act)
++            self.create_service(Trigger, '/omx_throw/stop_act', self._stop_throw_act)
++
+         self.get_logger().info('ROS services initialized successfully')
+ 
+     def _setup_timer_callbacks(self):
+@@ -514,7 +531,107 @@ class PhysicalAIServer(Node):
+             self.timer_manager.stop(timer_name=self.operation_mode)
+             return
+ 
++    def _set_leader_mode(self, request, response):
++        if self.on_inference or self.on_recording or self._throw_owns_control() or self.throw_controller.busy:
++            response.message = 'Stop inference or recording and return direct control before switching OMX mode.'
++            return response
++        self.leader_mode = request.data
++        self.throw_controller.leader_mode = request.data
++        response.success = True
++        return response
++
++    @staticmethod
++    def _throw_model_root():
++        return Path(__file__).resolve().parents[2] / 'lerobot/outputs/train'
++
++    @staticmethod
++    def _is_act_checkpoint(path):
++        try:
++            config = json.loads((path / 'config.json').read_text())
++            return (isinstance(config, dict)
++                    and (config.get('type') or config.get('model_type')) == 'act'
++                    and (path / 'model.safetensors').is_file())
++        except (OSError, ValueError):
++            return False
++
++    def _list_throw_models(self, request, response):
++        root = self._throw_model_root().resolve()
++        paths = sorted(
++            path for path in root.rglob('pretrained_model')
++            if path.resolve().is_relative_to(root) and self._is_act_checkpoint(path)
++        )
++        response.saved_policy_path = [str(path) for path in paths]
++        response.saved_policy_type = ['act'] * len(paths)
++        response.success = True
++        response.message = f'Found {len(paths)} local ACT checkpoints.'
++        return response
++
++    def _start_throw_act(self, request, response):
++        try:
++            if self.leader_mode:
++                raise ValueError('추론 전용 OMX 모드로 전환하세요.')
++            if self._throw_owns_control() or self.throw_controller.busy:
++                raise ValueError('ACT에 제어권을 반환한 뒤 다시 시작하세요.')
++            if self.on_inference or self.on_recording:
++                raise ValueError('진행 중인 추론 또는 기록을 먼저 종료하세요.')
++            if self.throw_controller.external_publishers():
++                raise ValueError('리더와 외부 관절 명령 발행을 먼저 종료하세요.')
++            self.throw_controller.measured()
++
++            task = request.task_info
++            path = Path(task.policy_path).resolve()
++            if (not path.is_relative_to(self._throw_model_root().resolve())
++                    or not self._is_act_checkpoint(path)):
++                raise ValueError('로컬 ACT 체크포인트를 다시 선택하세요.')
++            if not 1 <= task.fps <= 60:
++                raise ValueError('FPS는 1~60 범위여야 합니다.')
++            if len(task.task_instruction) != 1 or not task.task_instruction[0].strip():
++                raise ValueError('작업 지시를 입력하세요.')
++
++            if getattr(self, 'robot_type', None) != 'omx_f' or self.communicator is None:
++                robot = self.set_robot_type_callback(
++                    SetRobotType.Request(robot_type='omx_f'), SetRobotType.Response())
++                if not robot.success:
++                    raise ValueError(robot.message)
++            task.policy_path = str(path)
++            task.task_type = 'inference'
++            task.task_name = 'pingpong_pickup'
++            task.user_id = 'jun'
++            task.record_inference_mode = False
++            request.command = SendCommand.Request.START_INFERENCE
++            return self.user_interaction_callback(request, response)
++        except (RuntimeError, OSError, ValueError) as exc:
++            response.success = False
++            response.message = str(exc)
++            return response
++
++    def _stop_throw_act(self, request, response):
++        try:
++            self._stop_act_for_throw()
++            response.success = True
++            response.message = 'ACT 추론 정지. 현재 그리퍼 명령을 유지합니다.'
++        except ValueError as exc:
++            response.success = False
++            response.message = str(exc)
++        return response
++
++    def _stop_act_for_throw(self):
++        if self.on_recording:
++            raise ValueError('Finish recording before handing over control.')
++        was_inferencing = self.on_inference
++        self.on_inference = False
++        if was_inferencing and self.timer_manager is not None:
++            self.timer_manager.stop(timer_name='inference')
++        if self.inference_manager is not None:
++            self.inference_manager.clear_policy()
++        if was_inferencing and self.communicator is not None:
++            status = TaskStatus()
++            status.phase = TaskStatus.READY
++            self.communicator.publish_status(status)
++
+     def _inference_timer_callback(self):
++        if self._throw_owns_control():
++            return
+         error_msg = ''
+         current_status = TaskStatus()
+         camera_msgs, follower_msgs, _ = self.communicator.get_latest_data()
+@@ -541,12 +658,25 @@ class PhysicalAIServer(Node):
+             self.timer_manager.stop(timer_name=self.operation_mode)
+             return
+ 
+-        if self.inference_manager.policy is None:
+-            if not self.inference_manager.load_policy():
+-                self.get_logger().error('Failed to load policy')
+-                return
+-
+         try:
++            if self.inference_manager.policy is None:
++                if not self.inference_manager.load_policy():
++                    raise RuntimeError('Failed to load policy')
++                self.omx_waypoint_trajectory = None
++                settings = Path(self.inference_manager.policy_path) / 'waypoint_interpolation.json'
++                if settings.is_file():
++                    if (self.robot_type != 'omx_f' or self.total_joint_order != JOINT_NAMES or
++                            self.inference_manager.policy_type != 'act' or
++                            self.inference_manager.policy.config.temporal_ensemble_coeff is not None):
++                        raise ValueError(
++                            'Waypoint interpolation requires an OMX-F ACT policy without temporal ensembling.'
++                        )
++                    profile = json.loads(settings.read_text())
++                    self.omx_waypoint_trajectory = OmxWaypointTrajectory(
++                        self.inference_fps, **profile,
++                    )
++                    self.get_logger().info('OMX waypoint interpolation enabled.')
++
+             if not self.on_inference:
+                 self.get_logger().info('Inference mode is not active')
+                 current_status = self.data_manager.get_current_record_status()
+@@ -556,6 +686,10 @@ class PhysicalAIServer(Node):
+                 self.timer_manager.stop(timer_name=self.operation_mode)
+                 return
+ 
++            trajectory = self.omx_waypoint_trajectory
++            if trajectory is not None and not trajectory.ready():
++                return
++
+             action = self.inference_manager.predict(
+                 images=camera_data,
+                 state=follower_data,
+@@ -565,11 +699,14 @@ class PhysicalAIServer(Node):
+             self.get_logger().info(
+                 f'Action data: {action}')
+ 
+-            action_pub_msgs = self.data_manager.data_converter.tensor_array2joint_msgs(
+-                action,
+-                self.joint_topic_types,
+-                self.joint_order
+-            )
++            if trajectory is None:
++                action_pub_msgs = self.data_manager.data_converter.tensor_array2joint_msgs(
++                    action,
++                    self.joint_topic_types,
++                    self.joint_order
++                )
++            else:
++                action_pub_msgs = {'leader': trajectory.build(follower_data, action)}
+ 
+             self.communicator.publish_action(
+                 joint_msg_datas=action_pub_msgs
+@@ -763,6 +900,16 @@ class PhysicalAIServer(Node):
+ 
+     def user_interaction_callback(self, request, response):
+         try:
++            if self.leader_mode and request.command == SendCommand.Request.START_INFERENCE:
++                response.success = False
++                response.message = 'Select inference-only OMX mode first.'
++                return response
++            if self._throw_owns_control() and request.command in (
++                    SendCommand.Request.START_RECORD, SendCommand.Request.START_INFERENCE):
++                response.success = False
++                response.message = 'Give control back to ACT from OMX Throw first.'
++                return response
++
+             if request.command == SendCommand.Request.START_RECORD:
+                 if self.on_recording:
+                     self.get_logger().info('Restarting the recording.')
+@@ -787,6 +934,7 @@ class PhysicalAIServer(Node):
+                 self.joint_topic_types = self.communicator.get_publisher_msg_types()
+                 self.operation_mode = 'inference'
+                 task_info = request.task_info
++                self.inference_fps = task_info.fps
+                 self.task_instruction = task_info.task_instruction
+ 
+                 valid_result, result_message = self.inference_manager.validate_policy(
+@@ -798,6 +946,8 @@ class PhysicalAIServer(Node):
+                     self.get_logger().error(response.message)
+                     return response
+ 
++                self.inference_manager.clear_policy()
++                self.omx_waypoint_trajectory = None
+                 self.init_robot_control_parameters_from_user_task(
+                     task_info
+                 )
+@@ -814,10 +964,14 @@ class PhysicalAIServer(Node):
+                     response.message = 'Not currently recording'
+                 else:
+                     if request.command == SendCommand.Request.STOP:
+-                        self.get_logger().info('Stopping recording')
+-                        self.data_manager.record_stop()
++                        if self.on_inference:
++                            self.on_inference = False
++                            response.message = 'Inference stopped'
++                        if self.on_recording:
++                            self.get_logger().info('Stopping recording')
++                            self.data_manager.record_stop()
++                            response.message = 'Recording stopped'
+                         response.success = True
+-                        response.message = 'Recording stopped'
+ 
+                     elif request.command == SendCommand.Request.MOVE_TO_NEXT:
+                         self.get_logger().info('Moving to next episode')
+@@ -1059,6 +1213,10 @@ class PhysicalAIServer(Node):
+         return response
+ 
+     def set_robot_type_callback(self, request, response):
++        if self._throw_owns_control():
++            response.success = False
++            response.message = 'Give control back from OMX Throw before changing the robot.'
++            return response
+         try:
+             self.get_logger().info(f'Setting robot type to: {request.robot_type}')
+             self.operation_mode = 'collection'
 diff --git a/docker/start_omx_manager.sh b/docker/start_omx_manager.sh
 new file mode 100755
-index 0000000..609b83c
+index 0000000..075c1bd
 --- /dev/null
 +++ b/docker/start_omx_manager.sh
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,120 @@
 +#!/usr/bin/env bash
 +set -u
 +
 +cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
++compose=(docker compose -f docker-compose.yml)
 +manager_url=http://localhost/
++throw_panel=false
++case "${1:-}" in
++    --hardware-test)
++        export OMX_THROW_ENABLE_HARDWARE=1 OMX_THROW_ENABLE_RELEASE=0 OMX_RAISED_TEST_HOME=1
++        throw_panel=true
++        shift
++        ;;
++    --with-throw)
++        throw_panel=true
++        shift
++        ;;
++esac
++if [[ $# -ne 0 ]]; then
++    printf 'Usage: %s [--with-throw | --hardware-test]\n' "$0" >&2
++    exit 2
++fi
++if [[ "$throw_panel" == true ]]; then
++    compose+=(-f compose.throw.yml)
++    manager_url=http://localhost/omx-throw/
++fi
 +container=physical_ai_server
 +pid_file="/tmp/omx-physical-ai-server-$$.pid"
 +server_client=
 +browser_wait_pid=
++bringup_server_pid=
 +
 +open_manager() {
 +    xdg-open "$manager_url" ||
@@ -104,10 +551,18 @@ index 0000000..609b83c
 +    ( : </dev/tcp/localhost/9090 ) 2>/dev/null
 +}
 +
++server_service_available() {
++    timeout 3s docker exec "$container" bash --norc -c '
++        source /opt/ros/jazzy/setup.bash &&
++        source /root/ros2_ws/install/setup.bash &&
++        ros2 service type /get_robot_types
++    ' 2>/dev/null | grep -qx 'physical_ai_interfaces/srv/GetRobotTypeList'
++}
++
 +open_manager_when_ready() {
 +    for ((attempt = 0; attempt < 30; attempt++)); do
 +        if curl --fail --silent --max-time 1 --output /dev/null "$manager_url" &&
-+            rosbridge_listening; then
++            rosbridge_listening && server_service_available; then
 +            open_manager
 +            return
 +        fi
@@ -118,6 +573,10 @@ index 0000000..609b83c
 +}
 +
 +stop_server() {
++    if [[ -n "$bringup_server_pid" ]]; then
++        kill -TERM "$bringup_server_pid" 2>/dev/null || true
++        wait "$bringup_server_pid" || true
++    fi
 +    if [[ -n "$browser_wait_pid" ]]; then
 +        kill "$browser_wait_pid" 2>/dev/null || true
 +    fi
@@ -131,22 +590,39 @@ index 0000000..609b83c
 +    fi
 +}
 +
-+docker compose up -d physical_ai_manager physical_ai_server || exit 1
-+
-+if rosbridge_listening; then
-+    printf '%s\n' 'Port 9090 is already listening. Opening the existing Physical AI Manager.'
-+    open_manager
-+    exit
++if [[ "$throw_panel" == true ]] &&
++    ! docker image inspect omx-physical-ai-server:1.0.0-throw >/dev/null 2>&1; then
++    "${compose[@]}" build physical_ai_server || exit 1
 +fi
++"${compose[@]}" up -d physical_ai_manager physical_ai_server || exit 1
 +
 +trap stop_server EXIT
 +trap 'exit 130' INT
 +trap 'exit 143' TERM
 +
++if [[ "$throw_panel" == true ]]; then
++    docker exec physical_ai_manager nginx -s reload || exit 1
++    /usr/bin/python3 "$HOME/omx_ball_catch/panel_bringup.py" &
++    bringup_server_pid=$!
++fi
++
++if rosbridge_listening; then
++    if server_service_available; then
++        open_manager
++        if [[ -n "$bringup_server_pid" ]]; then
++            wait "$bringup_server_pid"
++        fi
++        exit
++    fi
++    printf '%s\n' 'Port 9090 is already in use but /get_robot_types is unavailable. Stop the old ROS launch and retry.' >&2
++    exit 1
++fi
++
 +docker exec "$container" bash --norc -c '
 +    printf "%s\n" "$$" > "$1" &&
 +    source /opt/ros/jazzy/setup.bash &&
 +    source /root/ros2_ws/install/setup.bash &&
++    export PYTHONPATH="/root/ros2_ws/src/physical_ai_tools/physical_ai_server${PYTHONPATH:+:$PYTHONPATH}" &&
 +    exec ros2 launch /root/ros2_ws/src/physical_ai_tools/physical_ai_server/launch/physical_ai_server_bringup.launch.py
 +' bash "$pid_file" &
 +server_client=$!
@@ -154,3 +630,1291 @@ index 0000000..609b83c
 +open_manager_when_ready &
 +browser_wait_pid=$!
 +wait "$server_client"
+diff --git a/docker/throw-runtime/Dockerfile b/docker/throw-runtime/Dockerfile
+new file mode 100644
+index 0000000..08262e6
+--- /dev/null
++++ b/docker/throw-runtime/Dockerfile
+@@ -0,0 +1,4 @@
++FROM robotis/physical-ai-server:1.0.0
++RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-control-msgs \
++    && rm -rf /var/lib/apt/lists/*
++ENV OMX_THROW_ENABLED=1
+diff --git a/physical_ai_manager/omx-throw/index.html b/physical_ai_manager/omx-throw/index.html
+new file mode 100644
+index 0000000..dd93ea0
+--- /dev/null
++++ b/physical_ai_manager/omx-throw/index.html
+@@ -0,0 +1,107 @@
++<!doctype html>
++<html lang="ko">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>OMX 투척 제어</title>
++<link rel="stylesheet" href="panel.css">
++<script src="panel.js" defer></script>
++</head>
++<body>
++<main>
++  <nav><a href="/">← Physical AI Manager</a><span id="connection" role="status">연결 중</span></nav>
++  <h1>OMX 투척 제어</h1>
++  <div class="status">
++    <div><span>제어권</span><strong id="owner">—</strong></div>
++    <div><span>현재 단계</span><strong id="phase">—</strong></div>
++    <div><span>모드</span><strong id="mode">—</strong></div>
++  </div>
++  <p id="notice" role="status" aria-live="polite"></p>
++  <section>
++    <h2>OMX 실행 모드</h2>
++    <p id="bringup-status" role="status">호스트 실행 상태 확인 중</p>
++    <div class="buttons">
++      <button id="bringup-leader" disabled>리더 연동 OMX 실행</button>
++      <button id="bringup-inference" disabled>추론 전용 OMX 실행</button>
++      <button id="bringup-stopped" type="button" disabled>OMX 종료</button>
++    </div>
++  </section>
++  <section>
++    <h2>ACT 집기 추론</h2>
++    <p id="act-status" role="status">ROS 연결 대기 중</p>
++    <form id="act-form">
++      <label>학습 체크포인트<select id="act-model" required>
++        <option value="">체크포인트 목록 대기 중</option>
++      </select></label>
++      <div class="fields">
++        <label>작업 지시<input id="act-instruction" value="pingpong_v01" required></label>
++        <label>FPS<input id="act-fps" type="number" min="1" max="60" step="1" value="15" required></label>
++      </div>
++      <p>ACT 시작 시 로봇이 움직입니다. 추론에는 학습 때와 같은 카메라 배치를 사용하세요.</p>
++      <div class="buttons">
++        <button id="act-start" type="submit" class="primary" disabled>ACT 추론 시작</button>
++        <button id="act-stop" type="button" class="stop" disabled>ACT 추론 정지</button>
++        <button id="act-reload" type="button" disabled>목록 새로고침</button>
++      </div>
++    </form>
++  </section>
++  <section>
++    <h2>제어권 전환</h2>
++    <p>ACT로 탁구공을 잡은 뒤 제어권을 넘깁니다. 전환은 현재 그리퍼 명령을 유지합니다.</p>
++    <div class="buttons">
++      <button data-command="take_control">ACT에서 제어권 가져오기</button>
++      <button data-command="give_back">ACT에 제어권 반환</button>
++      <button id="dry">Dry Run</button>
++      <button id="live" disabled>실물 테스트</button>
++      <button data-command="stop" class="stop">정지 요청</button>
++    </div>
++  </section>
++  <section>
++    <h2>현재 자세 저장</h2>
++    <p id="joint-state">관절 데이터 대기 중</p>
++    <p id="table-clearance"></p>
++    <p id="pose-clearance-settings"></p>
++    <div class="buttons">
++      <button data-command="save_ready">현재 자세를 준비 자세로 저장</button>
++      <button data-command="save_swing">현재 자세를 스윙 끝 자세로 저장</button>
++      <button data-command="save_reset">현재 자세를 초기 자세로 저장</button>
++      <button data-command="save_open">현재 그리퍼를 열림값으로 저장</button>
++      <button data-command="save_closed">수동 닫기 목표 저장 (선택)</button>
++    </div>
++    <p id="saved"></p>
++    <p id="gripper-values">그리퍼 설정값 대기 중</p>
++    <p id="pose-save-result" role="status" aria-live="polite"></p>
++  </section>
++  <section>
++    <h2>동작 테스트</h2>
++    <p id="motion-help" role="status">ROS 연결 대기 중</p>
++    <div class="buttons">
++      <button data-command="ready">준비 자세 이동</button>
++      <button data-command="swing_test">팔 스윙 테스트</button>
++      <button data-command="open">그리퍼 열기</button>
++      <button data-command="close">그리퍼 닫기</button>
++      <button data-command="measure_delay">그리퍼 개방 지연 측정</button>
++      <button data-command="reset">초기 자세 복귀</button>
++      <button class="primary" data-command="throw">던지기 실행</button>
++    </div>
++    <p id="motion-result" role="status" aria-live="polite"></p>
++    <progress id="dry-progress" aria-label="Dry Run 진행률" max="1" hidden></progress>
++    <p id="dry-preview" hidden></p>
++    <p id="delay"></p>
++  </section>
++  <section>
++    <h2>속도와 릴리스 타이밍</h2>
++    <form id="settings">
++      <div class="fields">
++        <label>동작 속도 배율<input name="speed" type="number" min=".05" max="1" step=".01" required></label>
++        <label>릴리스 시점 (스윙 비율)<input name="release_fraction" type="number" min=".2" max=".8" step=".01" required></label>
++        <label>그리퍼 개방 지연 (ms)<input name="release_delay_ms" type="number" min="0" max="500" step=".1" required></label>
++        <label>작업면 높이 (베이스 원점 기준, m)<input name="table_height_m" type="number" min="-.1" max=".1" step=".001" required></label>
++        <label>최소 여유 높이 (m)<input name="clearance_m" type="number" min=".015" max=".1" step=".001" required></label>
++      </div>
++      <div class="buttons"><button type="submit">설정 저장</button><button type="button" id="use-delay">측정값을 지연 칸에 입력</button></div>
++    </form>
++  </section>
++</main>
++</body>
++</html>
+diff --git a/physical_ai_manager/omx-throw/panel.css b/physical_ai_manager/omx-throw/panel.css
+new file mode 100644
+index 0000000..abd5d4c
+--- /dev/null
++++ b/physical_ai_manager/omx-throw/panel.css
+@@ -0,0 +1,25 @@
++:root{font:16px/1.55 system-ui,sans-serif;color:#152b36;background:#eff4f5}
++*{box-sizing:border-box}
++main{max-width:1040px;margin:38px auto;padding:0 24px 32px}
++nav{display:flex;justify-content:space-between;align-items:center;color:#28756d}
++a{color:#17625f;font-weight:650;text-decoration:none}
++h1{font-size:clamp(1.8rem,4vw,2.8rem);margin:.45em 0}
++h2{font-size:1.12rem;margin:0 0 12px}
++section,.status{background:white;border:1px solid #d9e4e6;border-radius:13px;padding:18px;margin:14px 0}
++.status,.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
++.status span{display:block;color:#4a646b;font-size:.85rem}
++p{margin:.5em 0;color:#36515d}
++#notice{min-height:1.5em;font-weight:650}
++#notice.error,#pose-save-result.error,#motion-result.error,#table-clearance.error{color:#a51c32}
++.buttons{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 3px}
++button,input,select{font:inherit}
++button{padding:8px 13px;border:1px solid #b9cdcf;border-radius:8px;background:#f4f9fa;color:inherit;cursor:pointer}
++button.primary{background:#15645a;color:white}
++button.stop{background:#9a233b;color:#fff;border-color:#9a233b}
++button:disabled{opacity:.45;cursor:default}
++label{font-size:.88rem;color:#36515d}
++input,select{width:100%;display:block;margin-top:5px;padding:7px;border:1px solid #b9cdcf;border-radius:7px;color:#132b34}
++
++#act-form .fields{margin-top:12px}
++
++.joint-out-of-range{color:#a51c32;font-weight:700}
+diff --git a/physical_ai_manager/omx-throw/panel.js b/physical_ai_manager/omx-throw/panel.js
+new file mode 100644
+index 0000000..29e4394
+--- /dev/null
++++ b/physical_ai_manager/omx-throw/panel.js
+@@ -0,0 +1,391 @@
++'use strict';
++
++const element = (id) => document.getElementById(id);
++const pending = new Map();
++const form = element('settings');
++let socket;
++let sequence = 0;
++let lastStatus;
++let editing = false;
++let motionPending = false;
++let acceptedMotionMessage;
++let actCommandPending = false;
++const modelSelect = element('act-model');
++
++function notice(text, failed = false) {
++  element('notice').textContent = text;
++  element('notice').classList.toggle('error', failed);
++}
++
++function connect() {
++  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
++  socket = new WebSocket(`${scheme}//${location.host}/omx-rosbridge`);
++  socket.onopen = () => {
++    element('connection').textContent = 'ROS 연결됨';
++    refresh();
++    loadActModels();
++  };
++  socket.onclose = () => {
++    element('connection').textContent = '연결 끊김 · 재시도 중';
++    for (const request of pending.values()) request.reject(Error('ROS connection closed.'));
++    pending.clear();
++    lastStatus = undefined;
++    updateButtons();
++    setTimeout(connect, 1500);
++  };
++  socket.onmessage = ({data}) => {
++    let response;
++    try { response = JSON.parse(data); } catch { return; }
++    const request = pending.get(response.id);
++    if (!request || !['service_response', 'status'].includes(response.op)) return;
++    pending.delete(response.id);
++    if (response.result === false || response.level === 'error') {
++      request.reject(Error(response.msg || response.values?.message || 'ROS service failed.'));
++    } else {
++      request.resolve(response.values);
++    }
++  };
++}
++
++function service(name, type, args = {}) {
++  if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(Error('ROS 연결 대기 중'));
++  const id = `omx-throw-${++sequence}`;
++  return new Promise((resolve, reject) => {
++    pending.set(id, {resolve, reject});
++    socket.send(JSON.stringify({op: 'call_service', id, service: `/omx_throw/${name}`, type, args}));
++    setTimeout(() => {
++      if (pending.delete(id)) reject(Error('ROS service timed out.'));
++    }, 3500);
++  });
++}
++
++function trigger(name) {
++  return service(name, 'std_srvs/srv/Trigger').then((value) => {
++    if (!value?.success) throw Error(value?.message || 'Command failed.');
++    return value.message;
++  });
++}
++
++const motionPoses = {
++  ready: ['ready'], swing_test: ['ready', 'swing'], open: [], close: [],
++  measure_delay: [], reset: ['reset'], throw: ['ready', 'swing', 'reset'],
++};
++const poseLabels = {ready: '준비 자세', swing: '스윙 끝 자세', reset: '초기 자세'};
++
++function motionBlockReason(status, command) {
++  if (!status) return 'ROS 연결 대기 중';
++  if (status.leader_mode) return '리더 교시를 마친 뒤 추론 전용 OMX 모드로 전환하세요.';
++  if (status.owner !== 'direct') return '위의 ACT에서 제어권 가져오기를 누르세요.';
++  if (status.busy || motionPending) return '현재 동작이 끝나면 테스트할 수 있습니다.';
++  if (!status.joint_state_ready) return 'OMX-F 관절값 수신 대기 중';
++  if (!status.geometry_ready) return 'OMX-F 로봇 모델 수신 대기 중';
++  const missing = motionPoses[command].filter((name) => !status.poses[name]);
++  if (missing.length) return `${missing.map((name) => poseLabels[name]).join('·')}를 먼저 저장하세요.`;
++  if (command === 'measure_delay' && status.dry_run) return '개방 지연은 실물 테스트에서 측정할 수 있습니다.';
++  if (command === 'throw' && !status.dry_run && !status.release_enabled) return '실물 릴리스가 비활성화되어 있습니다.';
++  return '';
++}
++
++function updateButtons() {
++  const status = lastStatus;
++  const busy = status?.busy;
++  for (const button of document.querySelectorAll('[data-command]')) {
++    const command = button.dataset.command;
++    if (Object.hasOwn(motionPoses, command)) {
++      const reason = motionBlockReason(status, command);
++      button.disabled = Boolean(reason);
++      button.title = reason;
++      continue;
++    }
++    button.disabled = !status || (command === 'take_control' && status.leader_mode) ||
++      (busy && command !== 'stop');
++  }
++  const commonReason = motionBlockReason(status, 'open');
++  const throwReason = motionBlockReason(status, 'throw');
++  element('motion-help').textContent = commonReason ||
++    (throwReason ? `던지기 실행 · ${throwReason}` :
++      status.dry_run ? 'Dry Run은 예상 궤적만 표시합니다. 실제 로봇은 움직이지 않습니다.' : '실물 테스트가 활성화되어 있습니다.');
++  const connected = socket?.readyState === WebSocket.OPEN;
++  const actRunning = Boolean(status?.act_running);
++  element('act-start').disabled = status?.leader_mode || !status || status.owner !== 'act' || busy ||
++    actRunning || actCommandPending || !status.joint_state_ready || !modelSelect.value;
++  element('act-stop').disabled = !actRunning || actCommandPending;
++  element('act-reload').disabled = !connected || actCommandPending;
++  element('act-status').textContent = !status ? 'ROS 연결 대기 중'
++    : actRunning ? 'ACT 추론 실행 중'
++    : status.owner === 'direct' ? 'ROS 2 직접 제어 중 · ACT 시작 차단'
++    : status.leader_mode ? '추론 전용 OMX 모드를 선택하세요.'
++    : !status.joint_state_ready ? 'OMX-F 관절값 수신 대기 중 (/joint_states)' : 'ACT 추론 대기 중';
++  element('dry').disabled = !status || busy || status.dry_run;
++  element('live').disabled = !status?.hardware_enabled || busy || !status.dry_run ||
++    status.owner !== 'direct' || !status.joint_state_ready || !status.geometry_ready;
++  element('live').title = !status?.hardware_enabled ? '--hardware-test 옵션으로 매니저를 시작하세요.'
++    : status.owner !== 'direct' ? 'ACT에서 제어권을 가져오세요.' : '';
++  element('use-delay').disabled = status?.measured_delay_ms == null;
++  form.querySelector('[type=submit]').disabled = !status || busy;
++}
++
++async function loadActModels() {
++  const selected = modelSelect.value;
++  try {
++    const response = await service('act_models', 'physical_ai_interfaces/srv/GetSavedPolicyList');
++    if (!response?.success) throw Error(response?.message || '학습 파일 목록을 불러오지 못했습니다.');
++    const paths = response.saved_policy_path;
++    modelSelect.replaceChildren(new Option(
++      paths.length ? '체크포인트 선택' : '로컬 ACT 체크포인트 없음', ''));
++    for (const path of paths) {
++      modelSelect.add(new Option(path.split('/outputs/train/').pop(), path));
++    }
++    if (paths.includes(selected)) modelSelect.value = selected;
++  } catch (error) {
++    notice(error.message, true);
++  } finally {
++    updateButtons();
++  }
++}
++
++async function runActCommand(send) {
++  actCommandPending = true;
++  updateButtons();
++  try {
++    const response = await send();
++    if (!response?.success) throw Error(response?.message || 'ACT 명령이 실패했습니다.');
++    notice(response.message);
++  } catch (error) {
++    notice(error.message, true);
++  } finally {
++    actCommandPending = false;
++    refresh();
++  }
++}
++
++element('act-form').onsubmit = (event) => {
++  event.preventDefault();
++  runActCommand(() => service('start_act', 'physical_ai_interfaces/srv/SendCommand', {
++    command: 2,
++    task_info: {
++      policy_path: modelSelect.value,
++      task_instruction: [element('act-instruction').value.trim()],
++      fps: element('act-fps').valueAsNumber,
++    },
++  }));
++};
++element('act-stop').onclick = () => runActCommand(
++  () => service('stop_act', 'std_srvs/srv/Trigger'));
++element('act-reload').onclick = loadActModels;
++modelSelect.onchange = updateButtons;
++
++function renderMeasuredJoints(status) {
++  const line = element('joint-state');
++  if (!status.joint_state_ready || !status.joints) {
++    line.textContent = '관절 데이터 대기 중';
++    return;
++  }
++  line.replaceChildren();
++  status.joints.forEach((q, i) => {
++    const joint = document.createElement('span');
++    const limits = status.joint_limits?.[i];
++    const outside = limits && (q < limits[0] || q > limits[1]);
++    joint.textContent = `${i < 5 ? 'J' + (i + 1) : '그리퍼'} ${q.toFixed(outside ? 4 : 3)} rad`;
++    if (outside) {
++      joint.classList.add('joint-out-of-range');
++      joint.append(` (제한 초과 · 허용 ${limits[0].toFixed(4)} ~ ${limits[1].toFixed(4)} rad)`);
++    }
++    if (i > 0) line.append(' · ');
++    line.append(joint);
++  });
++}
++
++let polling = false;
++async function refresh() {
++  if (polling || !socket || socket.readyState !== WebSocket.OPEN) return;
++  polling = true;
++  try {
++    const status = JSON.parse(await trigger('status'));
++    lastStatus = status;
++    element('owner').textContent = status.owner === 'act' ? 'ACT' : 'ROS 2 직접 제어';
++    element('phase').textContent = status.phase;
++    element('mode').textContent = status.dry_run ? 'Dry Run' : '실물 테스트';
++    renderMeasuredJoints(status);
++    const {table_height_m: table, clearance_m: margin} = status.settings;
++    element('pose-clearance-settings').textContent =
++      `자동 저장 검사 기준 · 작업면 ${(table * 100).toFixed(2)} cm · 최소 여유 ${(margin * 100).toFixed(2)} cm`;
++    const clearance = status.table_clearance;
++    const clearanceLine = element('table-clearance');
++    clearanceLine.textContent = clearance
++      ? `현재 자세 · ${clearance.point} ${(clearance.height_m * 100).toFixed(2)} cm · 필요 높이 ${(clearance.minimum_m * 100).toFixed(2)} cm`
++      : '';
++    clearanceLine.classList.toggle('error', Boolean(clearance && clearance.height_m < clearance.minimum_m));
++    element('saved').textContent = ['ready', 'swing', 'reset'].map((key, i) =>
++      `${['준비', '스윙 끝', '초기'][i]} 자세 ${status.poses[key] ? '저장됨' : '미설정'}`).join(' · ');
++    const {open_position: open, closed_position: closed} = status.settings;
++    element('gripper-values').textContent =
++      `현재 그리퍼 설정 · 열림 ${open.toFixed(3)} rad · 닫힘 ${closed.toFixed(3)} rad`;
++    const progress = element('dry-progress');
++    progress.hidden = status.preview_progress == null;
++    progress.value = status.preview_progress ?? 0;
++    const preview = element('dry-preview');
++    preview.hidden = !status.preview_joints;
++    preview.textContent = status.preview_joints
++      ? `예상 자세 · ${status.preview_joints.map((q, i) =>
++        `${i < 5 ? 'J' + (i + 1) : '그리퍼'} ${q.toFixed(3)} rad`).join(' · ')}`
++      : '';
++    if (acceptedMotionMessage && !status.busy && status.message !== acceptedMotionMessage &&
++        status.message !== refresh.previousMessage) {
++      const completed = status.message === 'Dry Run completed. No motor command was sent.';
++      showMotionResult(completed ? 'Dry Run 완료 · 모터 명령을 보내지 않았습니다.' : status.message,
++        /stopped:|unavailable|rejected/i.test(status.message));
++      acceptedMotionMessage = undefined;
++    }
++    element('delay').textContent = status.measured_delay_ms == null
++      ? '개방 지연 측정값 없음'
++      : `그리퍼 움직임 감지까지 약 ${status.measured_delay_ms} ms`;
++    if (!editing) for (const input of form.querySelectorAll('input')) input.value = status.settings[input.name];
++    if (status.message !== refresh.previousMessage) notice(status.message);
++    refresh.previousMessage = status.message;
++  } catch (error) {
++    notice(error.message, true);
++  } finally {
++    polling = false;
++    updateButtons();
++  }
++}
++
++const saveLabels = {
++  save_ready: '준비 자세', save_swing: '스윙 끝 자세', save_reset: '초기 자세',
++  save_open: '그리퍼 열림값', save_closed: '그리퍼 닫힘값',
++};
++
++function showSaveResult(message, failed = false) {
++  const result = element('pose-save-result');
++  result.textContent = message;
++  result.classList.toggle('error', failed);
++}
++
++function showMotionResult(message, failed = false) {
++  const result = element('motion-result');
++  result.textContent = message;
++  result.classList.toggle('error', failed);
++}
++
++for (const button of document.querySelectorAll('[data-command]')) {
++  button.onclick = async () => {
++    const command = button.dataset.command;
++    const label = saveLabels[command];
++    const motion = Object.hasOwn(motionPoses, command);
++    if (label) showSaveResult(`${label} 저장 중…`);
++    if (motion) {
++      acceptedMotionMessage = undefined;
++      motionPending = true;
++      showMotionResult('궤적 검사 중…');
++      updateButtons();
++    }
++    try {
++      const message = await trigger(command);
++      if (label) showSaveResult(`${label} 저장 완료`);
++      else if (motion) {
++        acceptedMotionMessage = message;
++        showMotionResult(message);
++      } else if (command === 'stop') showMotionResult(message);
++      else notice(message);
++    } catch (error) {
++      if (motion || command === 'stop') {
++        showMotionResult(`실행 실패 · ${error.message}`, true);
++      } else if (!label) {
++        notice(error.message, true);
++      } else {
++        const reason = error.message === 'OMX gripper open position must be above closed position.'
++          ? '열림값은 닫힘값보다 커야 합니다. 그리퍼를 해당 위치로 움직인 뒤 다시 저장하세요.'
++          : error.message;
++        showSaveResult(`${label} 저장 실패 · ${reason}`, true);
++      }
++    } finally {
++      if (motion) motionPending = false;
++      refresh();
++    }
++  };
++}
++for (const [id, enable] of [['dry', true], ['live', false]]) {
++  element(id).onclick = async () => {
++    if (!enable && !window.confirm('실물 테스트에서는 동작 버튼을 누르면 실제 팔이 움직입니다. 공을 빼고 작업 반경을 확인했습니까?')) return;
++    try {
++      const response = await service('dry_run', 'std_srvs/srv/SetBool', {data: enable});
++      notice(response.message, !response.success);
++    } catch (error) { notice(error.message, true); }
++    refresh();
++  };
++}
++form.oninput = () => { editing = true; };
++form.onsubmit = async (event) => {
++  event.preventDefault();
++  const parameters = [...new FormData(form)].map(([name, value]) => ({
++    name, value: {type: 3, double_value: Number(value)},
++  }));
++  try {
++    const response = await service('settings', 'rcl_interfaces/srv/SetParametersAtomically', {parameters});
++    if (!response.result.successful) throw Error(response.result.reason);
++    editing = false;
++    notice('설정을 저장했습니다.');
++  } catch (error) { notice(error.message, true); }
++  refresh();
++};
++element('use-delay').onclick = () => {
++  form.elements.release_delay_ms.value = lastStatus.measured_delay_ms;
++  editing = true;
++};
++updateButtons();
++connect();
++setInterval(refresh, 800);
++
++const bringupModes = {leader: '리더 연동', inference: '추론 전용', stopped: '정지'};
++let bringupRequestPending = false;
++let bringupPollPending = false;
++
++function updateBringup(status) {
++  element('bringup-status').textContent = !status ? '호스트 실행 서비스 연결 대기 중'
++    : status.pending ? 'OMX 모드 전환 중'
++    : status.message || `패널에서 실행한 OMX · ${bringupModes[status.mode]}`;
++  for (const mode of Object.keys(bringupModes)) {
++    element(`bringup-${mode}`).disabled = !status || status.pending || bringupRequestPending ||
++      (mode === status.mode && !status.message) ||
++      (lastStatus?.act_running || lastStatus?.owner === 'direct');
++  }
++}
++
++async function readBringup() {
++  if (bringupPollPending || bringupRequestPending) return;
++  bringupPollPending = true;
++  try {
++    const response = await fetch('/omx-bringup/status', {signal: AbortSignal.timeout(2500)});
++    if (!response.ok) throw Error('호스트 실행 상태를 읽지 못했습니다.');
++    const status = await response.json();
++    if (!bringupRequestPending) updateBringup(status);
++  } catch {
++    updateBringup(undefined);
++  } finally {
++    bringupPollPending = false;
++  }
++}
++
++for (const mode of Object.keys(bringupModes)) {
++  element(`bringup-${mode}`).onclick = async () => {
++    if (mode !== 'stopped' &&
++        !window.confirm(`${bringupModes[mode]} 모드에서 팔이 초기 자세로 움직입니다. 작업 반경을 확인했습니까?`)) return;
++    bringupRequestPending = true;
++    updateBringup({pending: true});
++    try {
++      const response = await fetch(`/omx-bringup/${mode}`, {
++        method: 'POST', headers: {'X-OMX-Panel': '1'}, signal: AbortSignal.timeout(3000),
++      });
++      if (!response.ok) throw Error('OMX 모드 변경 요청이 거부됐습니다.');
++    } catch (error) {
++      notice(error.message, true);
++    } finally {
++      bringupRequestPending = false;
++      readBringup();
++    }
++  };
++}
++
++readBringup();
++setInterval(readBringup, 1000);
+diff --git a/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py b/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py
+new file mode 100644
+index 0000000..eb4170d
+--- /dev/null
++++ b/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py
+@@ -0,0 +1,67 @@
++"""Time the original OMX policy waypoints for spline interpolation."""
++
++import math
++import time
++
++from builtin_interfaces.msg import Duration
++from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
++
++
++JOINT_NAMES = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'gripper_joint_1']
++MAX_SEGMENT_SECONDS = 0.45
++GRIPPER_COMMAND_SECONDS = 0.01
++
++
++class OmxWaypointTrajectory:
++    def __init__(self, fps, max_velocity_rad_s, max_acceleration_rad_s2):
++        limits = (fps, max_velocity_rad_s, max_acceleration_rad_s2)
++        if any(not math.isfinite(value) or value <= 0 for value in limits):
++            raise ValueError('Waypoint FPS, velocity and acceleration limits must be positive.')
++        self.period = 1.0 / fps
++        self.max_velocity = max_velocity_rad_s
++        self.max_acceleration = max_acceleration_rad_s2
++        self.ready_at = 0.0
++        self.last_gripper_target = None
++
++    def ready(self):
++        return time.monotonic() >= self.ready_at
++
++    def build(self, measured, action):
++        start = [float(value) for value in measured]
++        target = [float(value) for value in action]
++        if len(start) != 6 or len(target) != 6 or not all(map(math.isfinite, start + target)):
++            raise ValueError('OMX waypoint interpolation requires six finite joint positions.')
++
++        # Peak velocity and acceleration of a rest-to-rest quintic segment.
++        distance = max(abs(target[i] - start[i]) for i in range(5))
++        travel_time = max(
++            self.period,
++            1.875 * distance / self.max_velocity,
++            math.sqrt((10 * math.sqrt(3) / 3) * distance / self.max_acceleration),
++        )
++        if travel_time > MAX_SEGMENT_SECONDS:
++            raise ValueError('OMX waypoint is too far from the measured pose for a short segment.')
++
++        gripper = start[5] if self.last_gripper_target is None else self.last_gripper_target
++        start[5] = gripper
++        points = [
++            self.point(start, 0),
++            self.point([*target[:5], gripper], travel_time),
++        ]
++        if target[5] != gripper:
++            travel_time += GRIPPER_COMMAND_SECONDS
++            points.append(self.point(target, travel_time))
++
++        self.ready_at = time.monotonic() + travel_time
++        self.last_gripper_target = target[5]
++        return JointTrajectory(joint_names=JOINT_NAMES, points=points)
++
++    @staticmethod
++    def point(positions, seconds):
++        sec, nanosec = divmod(round(seconds * 1_000_000_000), 1_000_000_000)
++        return JointTrajectoryPoint(
++            positions=positions,
++            velocities=[0.0] * len(JOINT_NAMES),
++            accelerations=[0.0] * len(JOINT_NAMES),
++            time_from_start=Duration(sec=sec, nanosec=nanosec),
++        )
+diff --git a/physical_ai_server/physical_ai_server/throw_controller.py b/physical_ai_server/physical_ai_server/throw_controller.py
+new file mode 100644
+index 0000000..c3618e3
+--- /dev/null
++++ b/physical_ai_server/physical_ai_server/throw_controller.py
+@@ -0,0 +1,640 @@
++"""OMX-F taught-pose throw planning and ROS 2 action ownership."""
++
++from dataclasses import dataclass
++import json
++import math
++import os
++from pathlib import Path
++import tempfile
++import time
++import xml.etree.ElementTree as ET
++
++import numpy as np
++from action_msgs.msg import GoalStatus, GoalStatusArray
++from builtin_interfaces.msg import Duration
++from control_msgs.action import FollowJointTrajectory
++from rcl_interfaces.msg import ParameterType, SetParametersResult
++from rcl_interfaces.srv import SetParametersAtomically
++from rclpy.action import ActionClient
++from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
++from sensor_msgs.msg import JointState
++from std_msgs.msg import String
++from std_srvs.srv import SetBool, Trigger
++from trajectory_msgs.msg import JointTrajectoryPoint
++
++
++JOINTS = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'gripper_joint_1')
++ACTION = '/arm_controller/follow_joint_trajectory'
++ACT_TOPIC = '/leader/joint_trajectory'
++TICK_RADIANS = math.pi / 2048
++LOWER = np.array([-math.pi * 1.5, (830 - 2048) * TICK_RADIANS, -math.pi / 2,
++                  -math.radians(100), -math.pi, 0.0])
++UPPER = np.array([math.pi * 2, (3129 - 2048) * TICK_RADIANS, (3140 - 2048) * TICK_RADIANS,
++                  math.radians(100), math.pi, 1.1])
++DEFAULTS = {
++    'speed': 0.25, 'release_fraction': 0.50, 'release_delay_ms': 0.0,
++    'table_height_m': 0.0, 'clearance_m': 0.025, 'open_position': 0.92,
++    'closed_position': 0.17,
++}
++SETTING_BOUNDS = {
++    'speed': (0.05, 1.0), 'release_fraction': (0.20, 0.80),
++    'release_delay_ms': (0.0, 500.0), 'table_height_m': (-0.10, 0.10),
++    'clearance_m': (0.015, 0.10), 'open_position': (0.0, 1.1),
++    'closed_position': (0.0, 1.1),
++}
++
++
++def duration_message(seconds):
++    sec, nanosec = divmod(round(seconds * 1e9), 1_000_000_000)
++    return Duration(sec=sec, nanosec=nanosec)
++
++
++def check_position(q, source='자세'):
++    q = np.asarray(q, dtype=float)
++    if q.shape != (len(JOINTS),):
++        raise ValueError(f'{source}: 관절 위치가 {len(JOINTS)}개여야 합니다.')
++    outside = np.flatnonzero(~np.isfinite(q) | (q < LOWER) | (q > UPPER))
++    if outside.size:
++        detail = ', '.join(
++            f'{JOINTS[i]} {q[i]:+.4f} rad (허용 {LOWER[i]:+.4f} ~ {UPPER[i]:+.4f})'
++            for i in outside
++        )
++        raise ValueError(f'{source} 관절 제한 초과 · {detail}')
++    return q
++
++def nominal_duration(start, end, scale):
++    distance = float(np.max(np.abs(end - start)))
++    velocity = 1.8 * scale
++    acceleration = 12.0 * scale ** 2
++    return max(0.30, 1.875 * distance / velocity,
++               math.sqrt(10 * math.sqrt(3) * distance / (3 * acceleration)))
++
++
++def profile(start, end, duration, seconds):
++    if seconds <= 0:
++        return start.copy(), np.zeros_like(start), np.zeros_like(start)
++    if seconds >= duration:
++        return end.copy(), np.zeros_like(end), np.zeros_like(end)
++    u = seconds / duration
++    delta = end - start
++    return (
++        start + delta * (10 * u**3 - 15 * u**4 + 6 * u**5),
++        delta * (30 * u**2 - 60 * u**3 + 30 * u**4) / duration,
++        delta * (60 * u - 180 * u**2 + 120 * u**3) / duration**2,
++    )
++
++
++def axis_rotation(axis, angle):
++    x, y, z = axis / np.linalg.norm(axis)
++    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
++    return np.eye(3) + math.sin(angle) * skew + (1 - math.cos(angle)) * (skew @ skew)
++
++
++class OmxGeometry:
++    def __init__(self, description):
++        robot = ET.fromstring(description)
++        by_child = {joint.find('child').get('link'): joint for joint in robot.findall('joint')}
++        self.chain = []
++        link = 'end_effector_link'
++        while link != 'link0':
++            joint = by_child.get(link)
++            if joint is None:
++                raise ValueError('OMX link0 → end_effector_link chain not found.')
++            origin = joint.find('origin')
++            xyz = np.fromstring(origin.get('xyz', '0 0 0'), sep=' ')
++            r, p, y = np.fromstring(origin.get('rpy', '0 0 0'), sep=' ')
++            rotation = (axis_rotation(np.array([0, 0, 1]), y) @
++                        axis_rotation(np.array([0, 1, 0]), p) @
++                        axis_rotation(np.array([1, 0, 0]), r))
++            name = joint.get('name')
++            axis = None
++            if joint.get('type') != 'fixed':
++                axis = np.fromstring(joint.find('axis').get('xyz'), sep=' ')
++            self.chain.append((name, xyz, rotation, axis))
++            link = joint.find('parent').get('link')
++        self.chain.reverse()
++        if [name for name, _, _, axis in self.chain if axis is not None] != list(JOINTS[:5]):
++            raise ValueError('Unexpected joint order in OMX robot description.')
++
++    def arm_points(self, q):
++        rotation = np.eye(3)
++        point = np.zeros(3)
++        points = [point]
++        for name, xyz, origin_rotation, axis in self.chain:
++            point = point + rotation @ xyz
++            rotation = rotation @ origin_rotation
++            if axis is not None:
++                rotation = rotation @ axis_rotation(axis, q[JOINTS.index(name)])
++            points.append(point)
++        return np.asarray(points)
++
++    def lowest_arm_point(self, points):
++        index = int(np.argmin(points[3:, 2])) + 3
++        name = self.chain[index - 1][0]
++        return ('TCP' if index == len(points) - 1 else name), float(points[index, 2])
++
++    def check_clearance(self, q, minimum_height, source='자세'):
++        points = self.arm_points(q)
++        name, height = self.lowest_arm_point(points)
++        if height < minimum_height:
++            raise ValueError(
++                f'{source} 작업면 여유 부족 · {name} 높이 {height * 100:.2f} cm, '
++                f'필요 높이 {minimum_height * 100:.2f} cm (로봇 베이스 기준).')
++        # Coarse self-clearance screen for non-adjacent articulated link centerlines.
++        segments = [np.linspace(a, b, 7) for a, b in zip(points[2:-1], points[3:])]
++        for i, first in enumerate(segments):
++            for second in segments[i + 3:]:
++                if np.min(np.linalg.norm(first[:, None] - second[None, :], axis=2)) < .025:
++                    raise ValueError('Non-adjacent arm links are too close in the sampled path.')
++        return float(points[-1, 2])
++
++
++@dataclass
++class MotionPlan:
++    goal: FollowJointTrajectory.Goal
++    duration: float
++    phases: list
++    end: np.ndarray
++    minimum_tcp: float
++    release_command_at: float | None = None
++
++
++def build_plan(current, mode, poses, settings, geometry):
++    start = check_position(current, '동작 시작 자세')
++    boundaries = []
++    release_command_at = None
++    minimum_height = settings['table_height_m'] + settings['clearance_m']
++    tcp_heights = []
++    goal = FollowJointTrajectory.Goal()
++    goal.trajectory.joint_names = list(JOINTS)
++
++    def append_sample(seconds, q, v, a, source):
++        check_position(q, source)
++        tcp_heights.append(geometry.check_clearance(q, minimum_height, source))
++        at = duration_message(seconds)
++        if goal.trajectory.points and at == goal.trajectory.points[-1].time_from_start:
++            return
++        goal.trajectory.points.append(JointTrajectoryPoint(
++            positions=q.tolist(), velocities=v.tolist(), accelerations=a.tolist(),
++            time_from_start=at,
++        ))
++
++    append_sample(0, start, np.zeros(6), np.zeros(6), '동작 시작 자세')
++    elapsed = 0.0
++    cursor = start.copy()
++    if mode in ('ready', 'swing_test', 'throw'):
++        ready = check_position(poses['ready'], '저장한 준비 자세').copy()
++        ready[5] = cursor[5]
++        boundaries.append(('READY', ready, False))
++    if mode in ('swing_test', 'throw'):
++        swing = check_position(poses['swing'], '저장한 스윙 끝 자세').copy()
++        swing[5] = cursor[5]
++        if np.max(np.abs(swing[:5] - ready[:5])) < .02:
++            raise ValueError('Teach different READY and SWING arm poses.')
++        boundaries.append(('SWING', swing, mode == 'throw'))
++    if mode in ('reset', 'throw'):
++        reset = check_position(poses['reset'], '저장한 초기 자세').copy()
++        reset[5] = settings['open_position'] if mode == 'throw' else cursor[5]
++        boundaries.append(('RESET', reset, False))
++    if mode in ('open', 'close', 'measure'):
++        target = cursor.copy()
++        target[5] = settings['closed_position'] if mode == 'close' else settings['open_position']
++        boundaries.append(('GRIPPER', target, False))
++
++    phases = []
++    for label, endpoint, release in boundaries:
++        # Calibrate the same opening profile that will run inside a throw.
++        scale = 1.0 if mode == 'measure' else settings['speed']
++        duration = nominal_duration(cursor, endpoint, scale)
++        phase_duration = duration
++        start_time = elapsed
++        phases.append((start_time, label))
++        samples = set(np.linspace(0, duration, max(12, math.ceil(duration * 50)) + 1)[1:])
++        if release:
++            release_at = settings['release_fraction'] * duration
++            open_at = release_at - settings['release_delay_ms'] / 1000
++            gripper_time = nominal_duration(np.array([cursor[5]]), np.array([settings['open_position']]), 1.0)
++            if not 0 < open_at < duration:
++                raise ValueError('Release timing puts the opening command outside the swing.')
++            phases.extend([(start_time + release_at, 'RELEASE'),
++                           (start_time + max(duration / 2, release_at) + .02, 'FOLLOW_THROUGH')])
++            release_command_at = start_time + open_at
++            samples.update((open_at, open_at + gripper_time, release_at))
++            phase_duration = max(duration, open_at + gripper_time)
++            if phase_duration > duration:
++                samples.update(np.linspace(
++                    duration, phase_duration, math.ceil((phase_duration - duration) * 50) + 1,
++                ))
++        elif label == 'SWING':
++            phases.append((start_time + duration / 2, 'FOLLOW_THROUGH'))
++        for t in sorted(samples):
++            q, v, a = profile(cursor, endpoint, duration, t)
++            if release:
++                q[5], v[5], a[5] = (float(value[0]) for value in profile(
++                    np.array([cursor[5]]), np.array([settings['open_position']]),
++                    gripper_time, t - open_at,
++                ))
++            append_sample(start_time + t, q, v, a, f'{label} 궤적 {start_time + t:.3f}초')
++        cursor = endpoint.copy()
++        if release:
++            cursor[5] = settings['open_position']
++        elapsed += phase_duration
++
++    return MotionPlan(goal, elapsed, sorted(phases), cursor, min(tcp_heights), release_command_at)
++
++
++class ThrowController:
++    """Single-executor direct-control session integrated into Physical AI Server."""
++
++    def __init__(self, node, stop_act, act_running=lambda: False):
++        self.node = node
++        self.stop_act = stop_act
++        self.act_running = act_running
++        self.leader_mode = False
++        self.hardware_enabled = os.environ.get('OMX_THROW_ENABLE_HARDWARE') == '1'
++        self.release_enabled = os.environ.get('OMX_THROW_ENABLE_RELEASE') == '1'
++        self.dry_run = True
++        self.owns_control = False
++        self.handoff_at = 0.0
++        self.state = None
++        self.arm_speed = None
++        self.action_busy = False
++        self.geometry = None
++        self.phase = 'GRASP'
++        self.message = 'ACT controls grasping.'
++        self.plan = None
++        self.motion_start = None
++        self.pending_since = None
++        self.handle = None
++        self.cancelled = False
++        self.preview_q = None
++        self.measure_start = None
++        self.measure_position = None
++        self.measured_delay_ms = None
++        self.file = Path(os.environ.get('OMX_THROW_SETTINGS', '/workspace/omx_throw_settings.json'))
++        self.settings = DEFAULTS.copy()
++        self.poses = {}
++        self.load()
++        self.client = ActionClient(node, FollowJointTrajectory, ACTION)
++        self.subscriptions = [
++            node.create_subscription(JointState, '/joint_states', self.on_state,
++                                     qos_profile_sensor_data),
++            node.create_subscription(String, '/robot_description', self.on_description,
++                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)),
++            node.create_subscription(
++                GoalStatusArray, f'{ACTION}/_action/status', self.on_action_status,
++                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
++            ),
++        ]
++        commands = {
++            'status': self.status, 'take_control': self.claim, 'give_back': self.give_back,
++            'save_ready': lambda: self.save_pose('ready'),
++            'save_swing': lambda: self.save_pose('swing'),
++            'save_reset': lambda: self.save_pose('reset'),
++            'save_open': lambda: self.save_gripper('open_position'),
++            'save_closed': lambda: self.save_gripper('closed_position'),
++            'ready': lambda: self.run('ready'), 'swing_test': lambda: self.run('swing_test'),
++            'open': lambda: self.run('open'), 'close': lambda: self.run('close'),
++            'throw': lambda: self.run('throw'), 'reset': lambda: self.run('reset'),
++            'measure_delay': lambda: self.run('measure'), 'stop': self.stop,
++        }
++        self.services = [
++            node.create_service(Trigger, f'/omx_throw/{name}', self.trigger(fn))
++            for name, fn in commands.items()
++        ]
++        self.services.extend([
++            node.create_service(SetBool, '/omx_throw/dry_run', self.set_dry),
++            node.create_service(SetParametersAtomically, '/omx_throw/settings', self.configure),
++        ])
++        self.timer = node.create_timer(.025, self.tick)
++
++    @property
++    def busy(self):
++        return self.plan is not None
++
++    def trigger(self, operation):
++        def callback(_request, response):
++            try:
++                response.message = operation()
++                response.success = True
++            except (KeyError, OSError, ValueError, RuntimeError) as error:
++                response.message = str(error)
++                response.success = False
++            return response
++        return callback
++
++    def load(self):
++        if not self.file.is_file():
++            return
++        try:
++            data = json.loads(self.file.read_text())
++            if not isinstance(data, dict):
++                raise ValueError('Expected a JSON object.')
++            settings = DEFAULTS | data.get('settings', {})
++            self.validate(settings)
++            poses = {}
++            for name, pose in data.get('poses', {}).items():
++                if name in ('ready', 'swing', 'reset'):
++                    poses[name] = check_position(pose).tolist()
++            self.settings, self.poses = settings, poses
++        except (ValueError, TypeError, OSError) as error:
++            self.node.get_logger().warning(f'Could not read OMX throw settings: {error}')
++
++    @staticmethod
++    def validate(settings):
++        for name, value in settings.items():
++            if name not in SETTING_BOUNDS:
++                raise ValueError(f'Unknown setting: {name}')
++            lo, hi = SETTING_BOUNDS[name]
++            if not isinstance(value, (int, float)) or not math.isfinite(value) or not lo <= value <= hi:
++                raise ValueError(f'{name} must be in [{lo}, {hi}].')
++        if settings['closed_position'] >= settings['open_position']:
++            raise ValueError('OMX gripper open position must be above closed position.')
++
++    def save(self, settings, poses):
++        self.file.parent.mkdir(parents=True, exist_ok=True)
++        with tempfile.NamedTemporaryFile(mode='w', dir=self.file.parent, delete=False) as out:
++            temporary = Path(out.name)
++            json.dump({'settings': settings, 'poses': poses}, out, indent=2)
++        try:
++            temporary.replace(self.file)
++        finally:
++            temporary.unlink(missing_ok=True)
++        self.settings, self.poses = settings, poses
++
++    def configure(self, request, response):
++        try:
++            if self.busy:
++                raise ValueError('Stop the current test before changing settings.')
++            settings = self.settings.copy()
++            for parameter in request.parameters:
++                if parameter.value.type != ParameterType.PARAMETER_DOUBLE:
++                    raise ValueError(f'{parameter.name} must be a number.')
++                settings[parameter.name] = parameter.value.double_value
++            self.validate(settings)
++            self.save(settings, self.poses)
++            response.result = SetParametersResult(successful=True)
++        except (ValueError, OSError) as error:
++            response.result = SetParametersResult(successful=False, reason=str(error))
++        return response
++
++    def on_state(self, message):
++        names = list(message.name)
++        if not all(name in names and names.index(name) < len(message.position) for name in JOINTS):
++            return
++        q = np.array([message.position[names.index(name)] for name in JOINTS])
++        if np.all(np.isfinite(q)):
++            self.state = (time.monotonic(), q)
++            velocities = dict(zip(message.name, message.velocity))
++            if all(name in velocities and math.isfinite(velocities[name]) for name in JOINTS[:5]):
++                self.arm_speed = max(abs(velocities[name]) for name in JOINTS[:5])
++            else:
++                self.arm_speed = None
++            if (self.measure_start is not None and self.measured_delay_ms is None and
++                    q[5] - self.measure_position >= .03):
++                self.measured_delay_ms = round((self.state[0] - self.measure_start) * 1000, 1)
++
++    def on_action_status(self, message):
++        self.action_busy = any(item.status in (
++            GoalStatus.STATUS_ACCEPTED, GoalStatus.STATUS_EXECUTING, GoalStatus.STATUS_CANCELING,
++        ) for item in message.status_list)
++
++    def on_description(self, message):
++        try:
++            self.geometry = OmxGeometry(message.data)
++        except (ValueError, AttributeError, ET.ParseError):
++            self.geometry = None
++
++    def joint_state_ready(self):
++        return self.state is not None and time.monotonic() - self.state[0] <= .35
++
++    def measured(self):
++        if not self.joint_state_ready():
++            raise RuntimeError('OMX-F 관절값 수신 대기 중입니다. 팔로워의 /joint_states를 확인하세요.')
++        return check_position(self.state[1], '현재 실측 자세').copy()
++
++    def external_publishers(self):
++        own = (self.node.get_name(), self.node.get_namespace())
++        publishers = self.node.get_publishers_info_by_topic(ACT_TOPIC)
++        return len(publishers) > 1 or any(
++            (pub.node_name, pub.node_namespace) != own for pub in publishers
++        )
++
++    def claim(self):
++        if self.leader_mode:
++            raise RuntimeError("추론 전용 OMX 모드로 전환하세요.")
++        if self.busy:
++            raise RuntimeError('A direct-control operation is running.')
++        if self.external_publishers():
++            raise RuntimeError('Stop leader or external trajectory publishers before handoff.')
++        self.stop_act()
++        self.owns_control = True
++        self.handoff_at = time.monotonic()
++        self.preview_q = None
++        self.phase = 'HOLD'
++        self.message = 'ACT stopped. Holding the current grip.'
++        return self.message
++
++    def give_back(self):
++        if self.busy:
++            raise RuntimeError('Stop and wait for the direct trajectory before giving control back.')
++        self.owns_control = False
++        self.preview_q = None
++        self.phase = 'GRASP'
++        self.message = 'ACT inference can be started again.'
++        return self.message
++
++    def save_pose(self, name):
++        if self.busy:
++            raise RuntimeError('Wait for the current operation to finish.')
++        current = self.measured()
++        if self.geometry is None:
++            raise RuntimeError('작업면 높이를 검사하려면 OMX-F 로봇 모델을 수신해야 합니다.')
++        minimum_height = self.settings['table_height_m'] + self.settings['clearance_m']
++        self.geometry.check_clearance(current, minimum_height, '저장할 현재 자세')
++        poses = self.poses | {name: current.tolist()}
++        self.save(self.settings, poses)
++        return f'Saved measured {name} pose.'
++
++    def save_gripper(self, name):
++        if self.busy:
++            raise RuntimeError('Wait for the current operation to finish.')
++        candidate = self.settings | {name: float(self.measured()[5])}
++        self.validate(candidate)
++        self.save(candidate, self.poses)
++        return f'Saved measured {name}.'
++
++    def set_dry(self, request, response):
++        if self.busy:
++            response.message = '현재 동작을 먼저 정지하세요.'
++            return response
++        if not request.data:
++            if not self.hardware_enabled:
++                response.message = '실물 테스트 옵션으로 매니저를 시작하세요.'
++                return response
++            if not self.owns_control or self.leader_mode or self.external_publishers():
++                response.message = '리더를 종료하고 OMX 직접 제어권을 가져오세요.'
++                return response
++            if not self.joint_state_ready() or self.geometry is None or not self.client.server_is_ready():
++                response.message = 'OMX-F 관절값, 로봇 모델 또는 팔 컨트롤러를 확인하세요.'
++                return response
++        self.dry_run = request.data
++        self.preview_q = None
++        response.success = True
++        response.message = 'Dry Run' if self.dry_run else 'Hardware test mode, speed capped at 25%.'
++        return response
++
++    def run(self, mode):
++        if not self.owns_control or self.busy:
++            raise RuntimeError('Take direct control and stop any current operation.')
++        if self.external_publishers():
++            raise RuntimeError('Another trajectory publisher is present.')
++        if self.geometry is None:
++            raise RuntimeError('A valid OMX-F /robot_description is required.')
++        if not self.dry_run and time.monotonic() - self.handoff_at < .55:
++            raise RuntimeError('Wait for the previous ACT command to settle.')
++        if mode == 'measure' and self.dry_run:
++            raise RuntimeError('Gripper delay can only be measured during an approved hardware test.')
++        if not self.dry_run and getattr(self.node, 'robot_type', None) not in (None, 'omx_f'):
++            raise RuntimeError('OMX-F 이외의 로봇 유형이 설정되어 있습니다.')
++        if not self.dry_run and (self.action_busy or self.arm_speed is None or self.arm_speed > .12):
++            raise RuntimeError('Wait for the arm action to finish and the joints to settle.')
++        if not self.dry_run and mode == 'throw' and not self.release_enabled:
++            raise RuntimeError('Live ball release is disabled. Use Dry Run or the low-speed swing test.')
++        required = {'ready': ('ready',), 'swing_test': ('ready', 'swing'),
++                    'throw': ('ready', 'swing', 'reset'), 'reset': ('reset',)}
++        for name in required.get(mode, ()):
++            if name not in self.poses:
++                raise RuntimeError(f'Save the {name.upper()} pose first.')
++
++        current = (self.preview_q if self.dry_run and self.preview_q is not None else self.measured())
++        profile_settings = self.settings.copy()
++        if not self.dry_run and mode != 'throw':
++            profile_settings['speed'] = min(profile_settings['speed'], .25)
++        if not self.dry_run and mode == 'throw' and self.settings['open_position'] - current[5] <= .06:
++            raise RuntimeError('현재 그리퍼 위치에서 열림 목표까지의 이동 범위를 확인하세요.')
++        if mode == 'measure':
++            if self.settings['open_position'] - current[5] <= .06:
++                raise RuntimeError('Close the gripper before measuring its opening delay.')
++        plan = build_plan(current, mode, self.poses, profile_settings, self.geometry)
++        if not self.dry_run and not self.client.server_is_ready():
++            raise RuntimeError(f'{ACTION} is not ready.')
++        self.plan = plan
++        self.phase = plan.phases[0][1]
++        self.cancelled = False
++        self.message = (f'Planned {plan.duration:.2f}s, {len(plan.goal.trajectory.points)} points; '
++                        f'lowest TCP {plan.minimum_tcp * 100:.1f}cm.')
++        if plan.release_command_at is not None:
++            self.message += f' Open command at {plan.release_command_at:.3f}s.'
++        if self.dry_run:
++            self.motion_start = time.monotonic()
++        else:
++            self.pending_since = time.monotonic()
++            if mode == 'measure':
++                self.measure_position = current[5]
++                self.measured_delay_ms = None
++                self.measure_start = self.pending_since
++            future = self.client.send_goal_async(plan.goal)
++            future.add_done_callback(self.goal_accepted)
++        return self.message
++
++    def goal_accepted(self, future):
++        try:
++            self.handle = future.result()
++            if not self.handle.accepted:
++                self.finish('Controller rejected the trajectory.')
++                return
++            self.handle.get_result_async().add_done_callback(self.goal_finished)
++            self.motion_start = time.monotonic()
++            if self.cancelled:
++                self.handle.cancel_goal_async()
++        except Exception as error:
++            self.finish(f'Could not execute trajectory: {error}')
++
++    def goal_finished(self, future):
++        try:
++            result = future.result().result
++            message = 'Controller finished the trajectory.' if (
++                result.error_code == FollowJointTrajectory.Result.SUCCESSFUL and not self.cancelled
++            ) else f'Trajectory stopped: {result.error_string or result.error_code}'
++            if self.measure_start is not None:
++                detail = ('No opening detected' if self.measured_delay_ms is None else
++                          f'Opening detected after approximately {self.measured_delay_ms:.0f} ms')
++                message += f' {detail}. This measures gripper motion, not ball separation.'
++            self.finish(message)
++        except Exception as error:
++            self.finish(f'Trajectory result unavailable: {error}')
++
++    def finish(self, message):
++        self.plan = self.handle = self.motion_start = self.pending_since = None
++        self.measure_start = self.measure_position = None
++        self.phase = 'HOLD'
++        self.message = message
++
++    def tick(self):
++        if self.plan is None:
++            return
++        now = time.monotonic()
++        if not self.dry_run and not self.cancelled:
++            if (self.state is None or now - self.state[0] > .35 or self.external_publishers() or
++                    (self.motion_start is None and now - self.pending_since > 3) or
++                    (self.motion_start is not None and now - self.motion_start > self.plan.duration + 2)):
++                self.stop()
++                return
++        if self.motion_start is None or self.cancelled:
++            return
++        elapsed = now - self.motion_start
++        for start, phase in self.plan.phases:
++            if elapsed >= start:
++                self.phase = phase
++        if self.dry_run and elapsed >= self.plan.duration:
++            self.preview_q = self.plan.end
++            self.finish('Dry Run completed. No motor command was sent.')
++
++    def stop(self):
++        if self.plan is None:
++            return 'No direct trajectory is running.'
++        if self.dry_run:
++            self.finish('Dry Run stopped.')
++        elif not self.cancelled:
++            self.cancelled = True
++            if self.handle is not None:
++                self.handle.cancel_goal_async()
++            self.phase = 'STOPPING'
++            self.message = 'Cancellation requested. Waiting for controller result.'
++        return self.message
++
++    def status(self):
++        joints = self.state[1].tolist() if self.state is not None else None
++        preview = self.preview_q.tolist() if self.dry_run and self.preview_q is not None else None
++        progress = None
++        if self.dry_run and self.plan is not None and self.motion_start is not None:
++            elapsed = time.monotonic() - self.motion_start
++            progress = min(1.0, elapsed / self.plan.duration)
++            for point in reversed(self.plan.goal.trajectory.points):
++                stamp = point.time_from_start
++                if stamp.sec + stamp.nanosec / 1e9 <= elapsed:
++                    preview = list(point.positions)
++                    break
++        clearance = None
++        if joints is not None and self.joint_state_ready() and self.geometry is not None:
++            name, height = self.geometry.lowest_arm_point(self.geometry.arm_points(joints))
++            clearance = {
++                'point': name, 'height_m': height,
++                'minimum_m': self.settings['table_height_m'] + self.settings['clearance_m'],
++            }
++        return json.dumps({
++            'table_clearance': clearance,
++            'owner': 'direct' if self.owns_control else 'act',
++            'act_running': self.act_running(),
++            'leader_mode': self.leader_mode,
++            'joint_state_ready': self.joint_state_ready(),
++            'dry_run': self.dry_run, 'hardware_enabled': self.hardware_enabled,
++            'release_enabled': self.release_enabled,
++            'busy': self.busy, 'phase': self.phase, 'message': self.message,
++            'joints': joints, 'joint_limits': list(zip(LOWER.tolist(), UPPER.tolist())),
++            'preview_joints': preview, 'preview_progress': progress,
++            'poses': self.poses, 'settings': self.settings,
++            'geometry_ready': self.geometry is not None,
++            'measured_delay_ms': self.measured_delay_ms,
++        })
+diff --git a/docker/compose.throw.yml b/docker/compose.throw.yml
+new file mode 100644
+index 0000000..c584b8a
+--- /dev/null
++++ b/docker/compose.throw.yml
+@@ -0,0 +1,12 @@
++services:
++  physical_ai_manager:
++    volumes:
++      - ../physical_ai_manager/nginx.conf:/etc/nginx/conf.d/default.conf:ro
++      - ../physical_ai_manager/omx-throw:/usr/share/nginx/html/omx-throw:ro
++  physical_ai_server:
++    image: omx-physical-ai-server:1.0.0-throw
++    build:
++      context: ./throw-runtime
++    pull_policy: never
++    environment:
++      - OMX_THROW_ENABLED=1
