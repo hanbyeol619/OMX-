@@ -12,9 +12,76 @@ index 6c01820..455063b 100644
      volumes:
        - /dev:/dev
        - ./workspace:/workspace
+diff --git a/physical_ai_server/config/omx_f_config.yaml b/physical_ai_server/config/omx_f_config.yaml
+index b302ad7..694715c 100644
+--- a/physical_ai_server/config/omx_f_config.yaml
++++ b/physical_ai_server/config/omx_f_config.yaml
+@@ -3,12 +3,12 @@ physical_ai_server:
+     omx_f:
+       observation_list:
+         - camera1
+-        # - camera2 #check your camera topic from 'ros2 topic list' command
++        - camera2
+         - state
+ 
+       camera_topic_list:
+         - camera1:/camera1/image_raw/compressed
+-        # - camera2:/camera2/image_raw/compressed #check your camera topic from 'ros2 topic list' command
++        - camera2:/camera2/image_raw/compressed
+ 
+       joint_topic_list:
+         - follower:/joint_states
+diff --git a/physical_ai_server/launch/physical_ai_server.launch.py b/physical_ai_server/launch/physical_ai_server.launch.py
+index 170f705..0eab9d0 100644
+--- a/physical_ai_server/launch/physical_ai_server.launch.py
++++ b/physical_ai_server/launch/physical_ai_server.launch.py
+@@ -19,16 +19,12 @@
+ import glob
+ import os
+ 
+-from ament_index_python.packages import get_package_share_directory
+ from launch import LaunchDescription
+ from launch_ros.actions import Node
+ 
+ 
+ def generate_launch_description():
+-    # Find package share directory for the physical_ai_server package
+-    pkg_dir = get_package_share_directory('physical_ai_server')
+-
+-    config_dir = os.path.join(pkg_dir, 'config')
++    config_dir = os.path.join(os.path.dirname(__file__), '..', 'config')
+     config_files = glob.glob(os.path.join(config_dir, '*.yaml'))
+     config_files.sort()
+ 
+diff --git a/physical_ai_server/launch/physical_ai_server_bringup.launch.py b/physical_ai_server/launch/physical_ai_server_bringup.launch.py
+index 096388c..1ef4012 100644
+--- a/physical_ai_server/launch/physical_ai_server_bringup.launch.py
++++ b/physical_ai_server/launch/physical_ai_server_bringup.launch.py
+@@ -18,7 +18,6 @@
+ 
+ import os
+ 
+-from ament_index_python.packages import get_package_share_directory
+ from launch import LaunchDescription
+ from launch.actions import IncludeLaunchDescription
+ from launch.launch_description_sources import PythonLaunchDescriptionSource
+@@ -26,12 +25,11 @@ from launch_ros.actions import Node
+ 
+ 
+ def generate_launch_description():
+-    pkg_dir = get_package_share_directory('physical_ai_server')
+ 
+     # Include physical_ai_server.launch.py
+     physical_ai_server_launch = IncludeLaunchDescription(
+         PythonLaunchDescriptionSource(
+-            os.path.join(pkg_dir, 'launch', 'physical_ai_server.launch.py')
++            os.path.join(os.path.dirname(__file__), 'physical_ai_server.launch.py')
+         )
+     )
+ 
 diff --git a/docker/start_omx_manager.sh b/docker/start_omx_manager.sh
 new file mode 100755
-index 0000000..44451fc
+index 0000000..609b83c
 --- /dev/null
 +++ b/docker/start_omx_manager.sh
 @@ -0,0 +1,69 @@
@@ -80,7 +147,7 @@ index 0000000..44451fc
 +    printf "%s\n" "$$" > "$1" &&
 +    source /opt/ros/jazzy/setup.bash &&
 +    source /root/ros2_ws/install/setup.bash &&
-+    exec ros2 launch physical_ai_server physical_ai_server_bringup.launch.py
++    exec ros2 launch /root/ros2_ws/src/physical_ai_tools/physical_ai_server/launch/physical_ai_server_bringup.launch.py
 +' bash "$pid_file" &
 +server_client=$!
 +

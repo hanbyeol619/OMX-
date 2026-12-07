@@ -3,7 +3,7 @@ import sys
 from dynamixel_sdk import COMM_SUCCESS, PacketHandler, PortHandler
 
 port = PortHandler(
-    '/dev/serial/by-id/usb-ROBOTIS_OpenRB-150_200FF3E250323952582E3120FF050820-if00'
+    '/dev/serial/by-id/usb-ROBOTIS_OpenRB-150_9F3EB2F35157375037202020FF112D0D-if00'
 )
 packet = PacketHandler(2.0)
 motor_ids = [int(arg) for arg in sys.argv[1:]] or [11]

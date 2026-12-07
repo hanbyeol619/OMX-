@@ -1,8 +1,48 @@
+diff --git a/open_manipulator_bringup/launch/camera_usb_cam.launch.py b/open_manipulator_bringup/launch/camera_usb_cam.launch.py
+index 03fd438..ef9fe4b 100644
+--- a/open_manipulator_bringup/launch/camera_usb_cam.launch.py
++++ b/open_manipulator_bringup/launch/camera_usb_cam.launch.py
+@@ -21,6 +21,7 @@ from launch.actions import DeclareLaunchArgument
+ from launch.substitutions import LaunchConfiguration
+ from launch.substitutions import PathJoinSubstitution
+ from launch_ros.actions import Node
++from launch_ros.parameter_descriptions import ParameterValue
+ from launch_ros.substitutions import FindPackageShare
+ 
+ 
+@@ -39,6 +40,11 @@ def generate_launch_description():
+         ),
+     ]
+ 
++    declared_arguments.extend([
++        DeclareLaunchArgument('image_width', default_value='640'),
++        DeclareLaunchArgument('image_height', default_value='480'),
++    ])
++
+     # Launch configurations
+     name = LaunchConfiguration('name')
+     video_device = LaunchConfiguration('video_device')
+@@ -53,10 +59,15 @@ def generate_launch_description():
+         Node(
+             package='usb_cam',
+             executable='usb_cam_node_exe',
++            name=name,
+             parameters=[
+                 camera_config,
+                 {
+                     'video_device': video_device,
++                    'image_width': ParameterValue(LaunchConfiguration('image_width'), value_type=int),
++                    'image_height': ParameterValue(
++                        LaunchConfiguration('image_height'), value_type=int,
++                    ),
+                 },
+             ],
+             output='both',
 diff --git a/open_manipulator_bringup/launch/omx_ai.launch.py b/open_manipulator_bringup/launch/omx_ai.launch.py
-index 6106d89..835463b 100644
+index 6106d89..11da5aa 100644
 --- a/open_manipulator_bringup/launch/omx_ai.launch.py
 +++ b/open_manipulator_bringup/launch/omx_ai.launch.py
-@@ -18,29 +18,70 @@
+@@ -18,29 +18,71 @@
  
  """Launch file for AI teleoperation of OMX L for leader, OMX F for follower."""
  
@@ -45,7 +85,8 @@ index 6106d89..835463b 100644
 +    """Check both serial ports before starting any robot processes."""
 +    follower_port = LaunchConfiguration('follower_port').perform(context)
 +    leader_port = LaunchConfiguration('leader_port').perform(context)
-+    ports = (follower_port, leader_port)
++    use_leader = LaunchConfiguration('start_leader').perform(context).lower() == 'true'
++    ports = (follower_port, leader_port) if use_leader else (follower_port,)
 +    for port in ports:
 +        if not os.path.exists(port):
 +            raise RuntimeError(f'OMX serial port not found: {port}')
@@ -85,7 +126,7 @@ index 6106d89..835463b 100644
  
      # Step 2: Run the joint trajectory executor for the follower
      trajectory_params_file = PathJoinSubstitution([
-@@ -57,21 +98,40 @@ def generate_launch_description():
+@@ -57,21 +99,48 @@ def generate_launch_description():
          output='screen',
      )
  
@@ -100,7 +141,8 @@ index 6106d89..835463b 100644
 -        output='screen',
 -        shell=True,
 -    )
-+    start_leader = robot_process('omx_l_leader_ai.launch.py', leader_port)
++    if use_leader:
++        start_leader = robot_process('omx_l_leader_ai.launch.py', leader_port)
  
 -    return LaunchDescription([
 -        LogInfo(msg='Starting omx_f_follower_ai.launch.py...'),
@@ -110,12 +152,17 @@ index 6106d89..835463b 100644
 +        for camera_name in ('camera1', 'camera2'):
 +            device = LaunchConfiguration(f'{camera_name}_device').perform(context)
 +            if device:
-+                recording_processes.append(ExecuteProcess(
-+                    cmd=[
-+                        'ros2', 'launch', 'open_manipulator_bringup',
-+                        'camera_usb_cam.launch.py',
-+                        f'name:={camera_name}', f'video_device:={device}',
-+                    ],
++                # The wrist camera supports this smaller MJPEG streaming mode.
++                capture_args = []
++                if camera_name == 'camera2':
++                    capture_args = [
++                        f'image_{axis}:={LaunchConfiguration(f"camera2_{axis}").perform(context)}'
++                        for axis in ('width', 'height')
++                    ]
++                recording_processes.append(Node(
++                    package='open_manipulator_bringup',
++                    executable='camera_reconnect',
++                    arguments=[camera_name, device, *capture_args],
 +                    output='screen',
 +                ))
 +        recording_processes.append(ExecuteProcess(
@@ -128,6 +175,8 @@ index 6106d89..835463b 100644
 +            return []
 +        if event.returncode:
 +            return [EmitEvent(event=Shutdown(reason='OMX-F homing failed.'))]
++        if not use_leader:
++            return [LogInfo(msg='OMX-F homing completed. Ready for policy inference.')]
 +        return [LogInfo(msg='Starting omx_l_leader_ai.launch.py...'), start_leader]
 +
 +    return [
@@ -140,7 +189,7 @@ index 6106d89..835463b 100644
          # Step 2: Ensure joint_trajectory_executor starts after start_follower
          RegisterEventHandler(
              OnProcessStart(
-@@ -91,15 +151,45 @@ def generate_launch_description():
+@@ -91,15 +160,51 @@ def generate_launch_description():
          RegisterEventHandler(
              OnProcessExit(
                  target_action=joint_trajectory_executor,
@@ -166,6 +215,10 @@ index 6106d89..835463b 100644
 +    """Generate launch description for AI teleoperation."""
 +    return LaunchDescription([
 +        DeclareLaunchArgument(
++            'start_leader', default_value='true',
++            description='Start leader teleoperation after homing.',
++        ),
++        DeclareLaunchArgument(
 +            'start_recording_tools',
 +            default_value='true',
 +            description='Start the recording cameras, Physical AI server, and manager browser.',
@@ -174,14 +227,16 @@ index 6106d89..835463b 100644
 +            'camera1_device', default_value='/dev/video2', description='Camera 1 video device.',
 +        ),
 +        DeclareLaunchArgument(
-+            'camera2_device', default_value='',
-+            description='Optional camera 2 video device. Empty disables camera 2.',
++            'camera2_device', default_value='/dev/video4',
++            description='Gripper camera video device. Empty disables camera 2.',
 +        ),
++        DeclareLaunchArgument('camera2_width', default_value='320'),
++        DeclareLaunchArgument('camera2_height', default_value='240'),
 +        DeclareLaunchArgument(
 +            'follower_port',
 +            default_value=(
 +                '/dev/serial/by-id/'
-+                'usb-ROBOTIS_OpenRB-150_200FF3E250323952582E3120FF050820-if00'
++                'usb-ROBOTIS_OpenRB-150_9F3EB2F35157375037202020FF112D0D-if00'
 +            ),
 +            description='Serial port for the OMX-F follower.',
 +        ),
@@ -189,14 +244,14 @@ index 6106d89..835463b 100644
 +            'leader_port',
 +            default_value=(
 +                '/dev/serial/by-id/'
-+                'usb-ROBOTIS_OpenRB-150_DF82503150323952582E3120FF052243-if00'
++                'usb-ROBOTIS_OpenRB-150_6DA62CE25157375037202020FF131022-if00'
 +            ),
 +            description='Serial port for the OMX-L leader.',
 +        ),
 +        OpaqueFunction(function=start_teleoperation),
      ])
 diff --git a/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py b/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
-index 425baab..07dbfd5 100644
+index 425baab..2f1c4c7 100644
 --- a/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
 +++ b/open_manipulator_bringup/launch/omx_f_follower_ai.launch.py
 @@ -68,7 +68,10 @@ def generate_launch_description():
@@ -206,13 +261,13 @@ index 425baab..07dbfd5 100644
 -            default_value='/dev/ttyACM0',
 +            default_value=(
 +                '/dev/serial/by-id/'
-+                'usb-ROBOTIS_OpenRB-150_200FF3E250323952582E3120FF050820-if00'
++                'usb-ROBOTIS_OpenRB-150_9F3EB2F35157375037202020FF112D0D-if00'
 +            ),
              description='Port name for the hardware interface',
          ),
      ]
 diff --git a/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py b/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
-index 41f0851..bdbf26f 100644
+index 41f0851..4d50ab9 100644
 --- a/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
 +++ b/open_manipulator_bringup/launch/omx_l_leader_ai.launch.py
 @@ -57,7 +57,10 @@ def generate_launch_description():
@@ -222,8 +277,187 @@ index 41f0851..bdbf26f 100644
 -            default_value='/dev/ttyACM2',
 +            default_value=(
 +                '/dev/serial/by-id/'
-+                'usb-ROBOTIS_OpenRB-150_DF82503150323952582E3120FF052243-if00'
++                'usb-ROBOTIS_OpenRB-150_6DA62CE25157375037202020FF131022-if00'
 +            ),
              description='Port name for hardware connection.',
          ),
          DeclareLaunchArgument(
+diff --git a/open_manipulator_bringup/package.xml b/open_manipulator_bringup/package.xml
+index 493ccfd..b3693de 100644
+--- a/open_manipulator_bringup/package.xml
++++ b/open_manipulator_bringup/package.xml
+@@ -14,6 +14,7 @@
+   <author email="ywh@robotis.com">Wonho Yun</author>
+   <author email="wwj@robotis.com">Woojin Wie</author>
+   <depend>rclpy</depend>
++  <exec_depend>sensor_msgs</exec_depend>
+   <depend>dynamixel_hardware_interface</depend>
+   <depend>ros_gz_bridge</depend>
+   <depend>ros_gz_sim</depend>
+diff --git a/open_manipulator_bringup/setup.py b/open_manipulator_bringup/setup.py
+index cd5c582..60dacee 100644
+--- a/open_manipulator_bringup/setup.py
++++ b/open_manipulator_bringup/setup.py
+@@ -47,6 +47,7 @@ setup(
+     tests_require=['pytest'],
+     entry_points={
+         'console_scripts': [
++            'camera_reconnect = open_manipulator_bringup.camera_reconnect:main',
+             'joint_trajectory_executor = open_manipulator_bringup.joint_trajectory_executor:main',
+             'om_create_udev_rules = open_manipulator_bringup.om_create_udev_rules:main',
+         ],
+diff --git a/open_manipulator_bringup/open_manipulator_bringup/camera_reconnect.py b/open_manipulator_bringup/open_manipulator_bringup/camera_reconnect.py
+new file mode 100644
+index 0000000..4ebfb89
+--- /dev/null
++++ b/open_manipulator_bringup/open_manipulator_bringup/camera_reconnect.py
+@@ -0,0 +1,149 @@
++"""Keep a USB camera publisher running through disconnects and stream failures."""
++
++import argparse
++import os
++from pathlib import Path
++import signal
++import subprocess
++import time
++
++import rclpy
++from rclpy.executors import ExternalShutdownException
++from rclpy.qos import qos_profile_sensor_data
++from rclpy.utilities import remove_ros_args
++from sensor_msgs.msg import CompressedImage
++
++
++VIDEO_SYSFS = Path('/sys/class/video4linux')
++RETRY_SECONDS = 1.0
++FRAME_TIMEOUT_SECONDS = 6.0
++
++
++def device_identity(device):
++    if not device.is_char_device():
++        return None
++    entry = VIDEO_SYSFS / device.name
++    try:
++        return (entry / 'name').read_text().strip(), (entry / 'index').read_text().strip()
++    except OSError:
++        return None
++
++
++class CameraDevice:
++    def __init__(self, path):
++        self.path = Path(path)
++        device = self.path.resolve()
++        self.identity = device_identity(device)
++        self.stable_paths = [
++            link
++            for directory in ('/dev/v4l/by-id', '/dev/v4l/by-path')
++            for link in sorted(Path(directory).glob('*'))
++            if link.is_symlink() and link.resolve() == device
++        ]
++        if self.path.is_symlink() or self.path.parent != Path('/dev'):
++            self.stable_paths.insert(0, self.path)
++
++    def resolve(self):
++        for link in self.stable_paths:
++            device = link.resolve()
++            identity = device_identity(device)
++            if identity and (self.identity is None or self.identity == identity):
++                return device
++        if self.stable_paths:
++            return None
++
++        if self.identity is None:
++            device = self.path.resolve()
++            self.identity = device_identity(device)
++            return device if self.identity else None
++
++        matches = [
++            device for entry in VIDEO_SYSFS.glob('video*')
++            if device_identity(device := Path('/dev') / entry.name) == self.identity
++        ]
++        return matches[0] if len(matches) == 1 else None
++
++
++def stop_camera(process):
++    if process is None or process.poll() is not None:
++        return
++    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
++        try:
++            os.killpg(process.pid, signum)
++        except ProcessLookupError:
++            break
++        try:
++            process.wait(timeout=1)
++            return
++        except subprocess.TimeoutExpired:
++            continue
++    process.wait()
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('name')
++    parser.add_argument('device')
++    parser.add_argument('capture_args', nargs='*')
++    args = parser.parse_args(remove_ros_args()[1:])
++
++    camera = CameraDevice(args.device)
++    rclpy.init()
++    node = rclpy.create_node(f'{args.name}_reconnect')
++    process = None
++    active_device = None
++    last_frame = 0.0
++    waiting = False
++
++    def on_frame(message):
++        nonlocal last_frame
++        if message.data:
++            last_frame = time.monotonic()
++
++    subscription = node.create_subscription(
++        CompressedImage, f'/{args.name}/image_raw/compressed', on_frame, qos_profile_sensor_data,
++    )
++    try:
++        while rclpy.ok():
++            device = camera.resolve()
++            if process is not None:
++                if process.poll() is not None:
++                    node.get_logger().warning('Camera publisher exited. Retrying.')
++                elif device != active_device:
++                    node.get_logger().warning('Camera device changed or disconnected.')
++                elif time.monotonic() - last_frame > FRAME_TIMEOUT_SECONDS:
++                    node.get_logger().warning('Camera frames timed out. Restarting the publisher.')
++                else:
++                    rclpy.spin_once(node, timeout_sec=RETRY_SECONDS)
++                    continue
++                stop_camera(process)
++                process = None
++                time.sleep(RETRY_SECONDS)
++                continue
++
++            if device is None:
++                if not waiting:
++                    node.get_logger().warning(f'Waiting for camera at {args.device}.')
++                    waiting = True
++            else:
++                waiting = False
++                node.get_logger().info(f'Starting {args.name} on {device}.')
++                process = subprocess.Popen([
++                    'ros2', 'launch', 'open_manipulator_bringup', 'camera_usb_cam.launch.py',
++                    f'name:={args.name}', f'video_device:={device}', *args.capture_args,
++                ], start_new_session=True)
++                active_device = device
++                last_frame = time.monotonic()
++
++            rclpy.spin_once(node, timeout_sec=0)
++            if process is None:
++                time.sleep(RETRY_SECONDS)
++            else:
++                rclpy.spin_once(node, timeout_sec=RETRY_SECONDS)
++    except (KeyboardInterrupt, ExternalShutdownException):
++        pass
++    finally:
++        stop_camera(process)
++        node.destroy_subscription(subscription)
++        node.destroy_node()
++        rclpy.try_shutdown()

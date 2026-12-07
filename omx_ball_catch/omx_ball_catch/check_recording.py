@@ -10,10 +10,11 @@ from trajectory_msgs.msg import JointTrajectory
 def main():
     required = {
         '/camera1/image_raw/compressed': CompressedImage,
+        '/camera2/image_raw/compressed': CompressedImage,
         '/joint_states': JointState,
         '/leader/joint_trajectory': JointTrajectory,
     }
-    raw_topic = '/camera1/image_raw'
+    raw_topics = {'/camera1/image_raw': Image, '/camera2/image_raw': Image}
     received = set()
 
     def record(topic, message):
@@ -24,7 +25,7 @@ def main():
     rclpy.init()
     node = rclpy.create_node('omx_ball_catch_check_recording')
     try:
-        for topic, message_type in {**required, raw_topic: Image}.items():
+        for topic, message_type in {**required, **raw_topics}.items():
             node.create_subscription(
                 message_type, topic, partial(record, topic), qos_profile_sensor_data,
             )
@@ -35,7 +36,7 @@ def main():
                 break
             rclpy.spin_once(node, timeout_sec=remaining)
 
-        for topic in (*required, raw_topic):
+        for topic in (*required, *raw_topics):
             status = 'received' if topic in received else 'no message'
             print(f'{topic}: {status}')
         return 0 if received.issuperset(required) else 1

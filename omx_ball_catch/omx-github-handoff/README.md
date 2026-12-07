@@ -1,8 +1,8 @@
 # 장비 설정과 실행 자료
 
 - [빠른 시작 PDF](OMX-Quick-Start.pdf) — 한 터미널에서 OMX, 카메라, Physical AI Manager 실행.
-- `omx-launch.patch` — OpenMANIPULATOR의 통합 Launch, 자동 dialout 접근 및 본 장비의 고정 USB 경로.
-- `physical-ai-fastdds.patch` — Physical AI Tools 서버의 Fast DDS / 도메인 3 / UDPv4 설정과 브라우저 시작 스크립트.
+- `omx-launch.patch` — OpenMANIPULATOR의 통합 Launch, 자동 dialout 접근 및 본 장비의 고정 USB 경로 및 그리퍼 카메라 실행.
+- `physical-ai-fastdds.patch` — Physical AI Tools 서버의 Fast DDS / 도메인 3 / UDPv4 설정과 브라우저 시작 스크립트 및 두 카메라 녹화 설정.
 - `omx_read_joint1.py` — OMX 구동을 종료한 뒤 DYNAMIXEL 오류, 전압, 토크, 위치를 읽는 스크립트.
 
 ## 원본 저장소에 적용

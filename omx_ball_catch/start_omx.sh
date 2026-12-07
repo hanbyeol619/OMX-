@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -e -o pipefail
+
+project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+omx_workspace="$HOME/open_manipulator"
+
+detect_only=false
+launch_args=()
+discovery_args=()
+wrist_first=false
+case "${1:-}" in
+    --detect-only)
+        detect_only=true
+        shift
+        ;;
+    --inference)
+        discovery_args=(--follower-only)
+        camera2_width=640
+        camera2_height=480
+        shift
+        while [[ "${1:-}" == --wrist-first || "${1:-}" == --camera2-low-res ]]; do
+            case "$1" in
+                --wrist-first) wrist_first=true ;;
+                --camera2-low-res) camera2_width=320; camera2_height=240 ;;
+            esac
+            shift
+        done
+        launch_args=(start_leader:=false "camera2_width:=$camera2_width" "camera2_height:=$camera2_height")
+        ;;
+esac
+
+source /opt/ros/jazzy/setup.bash
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-3}"
+hardware=$(/usr/bin/python3 "$project_dir/omx_ball_catch/discover_hardware.py" "${discovery_args[@]}" "$@")
+mapfile -t devices <<< "$hardware"
+if [[ "${#devices[@]}" -ne 4 ]]; then
+    printf '%s\n' 'OMX hardware detection did not return the expected arm and camera fields.' >&2
+    exit 1
+fi
+
+printf 'OMX-F: %s\nOMX-L: %s\nFixed camera: %s\nGripper camera: %s\n' "${devices[@]}"
+if [[ "$detect_only" == true ]]; then
+    exit 0
+fi
+
+cd "$omx_workspace"
+colcon build --symlink-install --packages-up-to \
+    open_manipulator_bringup om_joint_trajectory_command_broadcaster
+source install/setup.bash
+
+cd "$project_dir"
+colcon build --symlink-install --packages-select omx_ball_catch
+source install/local_setup.bash
+
+camera1_device=${devices[2]}
+camera2_device=${devices[3]}
+if [[ "$wrist_first" == true ]]; then
+    camera1_device=${devices[3]}
+    camera2_device=${devices[2]}
+    printf 'Model input camera1 (wrist): %s\nModel input camera2 (fixed): %s\n' \
+        "$camera1_device" "$camera2_device"
+fi
+
+exec ros2 launch open_manipulator_bringup omx_ai.launch.py \
+    "follower_port:=${devices[0]}" "leader_port:=${devices[1]}" \
+    "camera1_device:=$camera1_device" "camera2_device:=$camera2_device" \
+    "${launch_args[@]}"

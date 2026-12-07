@@ -3,3 +3,6 @@
 /log/
 __pycache__/
 *.py[cod]
+
+/camera_reference.json
+/camera_reference.png
