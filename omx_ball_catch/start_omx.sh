@@ -5,7 +5,16 @@ project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 omx_workspace="$HOME/open_manipulator"
 
 detect_only=false
-launch_args=()
+if [[ "${1:-}" == --panel-managed ]]; then
+    launch_manager=false
+    shift
+else
+    launch_manager=true
+fi
+launch_args=("start_manager:=$launch_manager")
+if [[ "$launch_manager" == false && "${OMX_RAISED_TEST_HOME:-0}" == 1 ]]; then
+    launch_args+=(raised_test_home:=true)
+fi
 discovery_args=()
 wrist_first=false
 case "${1:-}" in
@@ -18,14 +27,16 @@ case "${1:-}" in
         camera2_width=640
         camera2_height=480
         shift
-        while [[ "${1:-}" == --wrist-first || "${1:-}" == --camera2-low-res ]]; do
+        start_throw_panel=false
+        while [[ "${1:-}" == --wrist-first || "${1:-}" == --camera2-low-res || "${1:-}" == --with-throw ]]; do
             case "$1" in
+                --with-throw) start_throw_panel=true ;;
                 --wrist-first) wrist_first=true ;;
                 --camera2-low-res) camera2_width=320; camera2_height=240 ;;
             esac
             shift
         done
-        launch_args=(start_leader:=false "camera2_width:=$camera2_width" "camera2_height:=$camera2_height")
+        launch_args+=(start_leader:=false "start_throw_panel:=$start_throw_panel" "camera2_width:=$camera2_width" "camera2_height:=$camera2_height")
         ;;
 esac
 
@@ -42,6 +53,12 @@ fi
 printf 'OMX-F: %s\nOMX-L: %s\nFixed camera: %s\nGripper camera: %s\n' "${devices[@]}"
 if [[ "$detect_only" == true ]]; then
     exit 0
+fi
+
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/omx-bringup-$(id -u).lock"
+if ! flock -n 9; then
+    printf '%s\n' 'OMX bringup is already running. Stop it before starting another mode.' >&2
+    exit 1
 fi
 
 cd "$omx_workspace"
