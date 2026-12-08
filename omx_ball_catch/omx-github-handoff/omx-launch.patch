@@ -1,8 +1,13 @@
 diff --git a/open_manipulator_bringup/launch/camera_usb_cam.launch.py b/open_manipulator_bringup/launch/camera_usb_cam.launch.py
-index 03fd438..ef9fe4b 100644
+index 03fd438..63f6258 100644
 --- a/open_manipulator_bringup/launch/camera_usb_cam.launch.py
 +++ b/open_manipulator_bringup/launch/camera_usb_cam.launch.py
-@@ -21,6 +21,7 @@ from launch.actions import DeclareLaunchArgument
+@@ -18,13 +18,18 @@
+ 
+ from launch import LaunchDescription
+ from launch.actions import DeclareLaunchArgument
++from launch.substitutions import EqualsSubstitution
++from launch.substitutions import IfElseSubstitution
  from launch.substitutions import LaunchConfiguration
  from launch.substitutions import PathJoinSubstitution
  from launch_ros.actions import Node
@@ -10,19 +15,33 @@ index 03fd438..ef9fe4b 100644
  from launch_ros.substitutions import FindPackageShare
  
  
-@@ -39,6 +40,11 @@ def generate_launch_description():
+ def generate_launch_description():
++    name = LaunchConfiguration('name')
++    is_preview_camera = EqualsSubstitution(name, 'camera3')
+     # Declare launch arguments
+     declared_arguments = [
+         DeclareLaunchArgument(
+@@ -39,8 +44,17 @@ def generate_launch_description():
          ),
      ]
  
-+    declared_arguments.extend([
-+        DeclareLaunchArgument('image_width', default_value='640'),
-+        DeclareLaunchArgument('image_height', default_value='480'),
-+    ])
+-    # Launch configurations
+-    name = LaunchConfiguration('name')
++    for argument, preview, default in (
++        ('image_width', '320', '640'),
++        ('image_height', '240', '480'),
++        ('capture_pixel_format', 'yuyv2rgb', 'mjpeg2rgb'),
++        ('framerate', '25.0', '30.0'),
++    ):
++        declared_arguments.append(DeclareLaunchArgument(
++            argument,
++            default_value=IfElseSubstitution(is_preview_camera, preview, default),
++        ))
 +
-     # Launch configurations
-     name = LaunchConfiguration('name')
      video_device = LaunchConfiguration('video_device')
-@@ -53,10 +59,15 @@ def generate_launch_description():
+ 
+     camera_config = PathJoinSubstitution([
+@@ -53,10 +67,19 @@ def generate_launch_description():
          Node(
              package='usb_cam',
              executable='usb_cam_node_exe',
@@ -31,6 +50,10 @@ index 03fd438..ef9fe4b 100644
                  camera_config,
                  {
                      'video_device': video_device,
++                    'pixel_format': ParameterValue(
++                        LaunchConfiguration('capture_pixel_format'), value_type=str,
++                    ),
++                    'framerate': ParameterValue(LaunchConfiguration('framerate'), value_type=float),
 +                    'image_width': ParameterValue(LaunchConfiguration('image_width'), value_type=int),
 +                    'image_height': ParameterValue(
 +                        LaunchConfiguration('image_height'), value_type=int,
@@ -39,10 +62,10 @@ index 03fd438..ef9fe4b 100644
              ],
              output='both',
 diff --git a/open_manipulator_bringup/launch/omx_ai.launch.py b/open_manipulator_bringup/launch/omx_ai.launch.py
-index 6106d89..a05872e 100644
+index 6106d89..ce94cbe 100644
 --- a/open_manipulator_bringup/launch/omx_ai.launch.py
 +++ b/open_manipulator_bringup/launch/omx_ai.launch.py
-@@ -18,29 +18,73 @@
+@@ -18,29 +18,74 @@
  
  """Launch file for AI teleoperation of OMX L for leader, OMX F for follower."""
  
@@ -60,6 +83,7 @@ index 6106d89..a05872e 100644
  from launch.actions import LogInfo
 +from launch.actions import OpaqueFunction
  from launch.actions import RegisterEventHandler
++from launch.actions import TimerAction
  from launch.event_handlers import OnProcessExit
  from launch.event_handlers import OnProcessStart
 +from launch.events import Shutdown
@@ -128,7 +152,7 @@ index 6106d89..a05872e 100644
  
      # Step 2: Run the joint trajectory executor for the follower
      trajectory_params_file = PathJoinSubstitution([
-@@ -50,28 +94,68 @@ def generate_launch_description():
+@@ -50,28 +95,70 @@ def generate_launch_description():
          'initial_positions.yaml',
      ])
  
@@ -168,22 +192,24 @@ index 6106d89..a05872e 100644
 -        start_follower,
 +    recording_processes = []
 +    if LaunchConfiguration('start_recording_tools').perform(context).lower() == 'true':
-+        for camera_name in ('camera1', 'camera2'):
++        for camera_name in ('camera1', 'camera2', 'camera3'):
 +            device = LaunchConfiguration(f'{camera_name}_device').perform(context)
 +            if device:
-+                # The wrist camera supports this smaller MJPEG streaming mode.
 +                capture_args = []
 +                if camera_name == 'camera2':
 +                    capture_args = [
 +                        f'image_{axis}:={LaunchConfiguration(f"camera2_{axis}").perform(context)}'
 +                        for axis in ('width', 'height')
 +                    ]
-+                recording_processes.append(Node(
++                camera_node = Node(
 +                    package='open_manipulator_bringup',
 +                    executable='camera_reconnect',
 +                    arguments=[camera_name, device, *capture_args],
 +                    output='screen',
-+                ))
++                )
++                if camera_name == 'camera3':
++                    camera_node = TimerAction(period=4.0, actions=[camera_node])
++                recording_processes.append(camera_node)
 +        if LaunchConfiguration('start_manager').perform(context).lower() == 'true':
 +            manager_command = [os.path.expanduser('~/physical_ai_tools/docker/start_omx_manager.sh')]
 +            if LaunchConfiguration('start_throw_panel').perform(context).lower() == 'true':
@@ -212,7 +238,7 @@ index 6106d89..a05872e 100644
          # Step 2: Ensure joint_trajectory_executor starts after start_follower
          RegisterEventHandler(
              OnProcessStart(
-@@ -91,15 +175,60 @@ def generate_launch_description():
+@@ -91,15 +178,63 @@ def generate_launch_description():
          RegisterEventHandler(
              OnProcessExit(
                  target_action=joint_trajectory_executor,
@@ -261,6 +287,9 @@ index 6106d89..a05872e 100644
 +        DeclareLaunchArgument(
 +            'camera2_device', default_value='/dev/video4',
 +            description='Gripper camera video device. Empty disables camera 2.',
++        ),
++        DeclareLaunchArgument(
++            'camera3_device', default_value='', description='Optional third preview camera device.',
 +        ),
 +        DeclareLaunchArgument('camera2_width', default_value='320'),
 +        DeclareLaunchArgument('camera2_height', default_value='240'),
@@ -340,10 +369,10 @@ index cd5c582..60dacee 100644
          ],
 diff --git a/open_manipulator_bringup/open_manipulator_bringup/camera_reconnect.py b/open_manipulator_bringup/open_manipulator_bringup/camera_reconnect.py
 new file mode 100644
-index 0000000..4ebfb89
+index 0000000..9445a36
 --- /dev/null
 +++ b/open_manipulator_bringup/open_manipulator_bringup/camera_reconnect.py
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,150 @@
 +"""Keep a USB camera publisher running through disconnects and stream failures."""
 +
 +import argparse
@@ -473,7 +502,8 @@ index 0000000..4ebfb89
 +                    waiting = True
 +            else:
 +                waiting = False
-+                node.get_logger().info(f'Starting {args.name} on {device}.')
++                options = ' '.join(args.capture_args)
++                node.get_logger().info(f'Starting {args.name} on {device}. Capture options: {options or "default"}')
 +                process = subprocess.Popen([
 +                    'ros2', 'launch', 'open_manipulator_bringup', 'camera_usb_cam.launch.py',
 +                    f'name:={args.name}', f'video_device:={device}', *args.capture_args,
