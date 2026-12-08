@@ -1,0 +1,8 @@
+{
+    "max_velocity_rad_s": 1.8,
+    "max_acceleration_rad_s2": 16.0,
+    "arm_deadband_rad": 0.008,
+    "snap_gripper": true,
+    "startup_open_rad": 0.676,
+    "keep_open_seconds": 1.0
+}
