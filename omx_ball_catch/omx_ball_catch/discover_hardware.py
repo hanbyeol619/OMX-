@@ -12,6 +12,9 @@ import sys
 
 MOTOR_IDS = {'follower': set(range(11, 17)), 'leader': set(range(1, 7))}
 CAMERA_MODELS = ('SNAP U2', 'Innomaker-U20CAM')
+CAMERA_MODEL_ALIASES = {
+    'Innomaker-U20CAM': ('UVC Camera (0c45:6367): Innomak',),
+}
 VIDEO_SYSFS = Path('/sys/class/video4linux')
 
 
@@ -82,6 +85,7 @@ def discover_camera(model, override):
             raise RuntimeError(f'Invalid V4L2 camera device: {override}')
         return device
 
+    names = (model, *CAMERA_MODEL_ALIASES.get(model, ()))
     candidates = []
     for entry in sorted(VIDEO_SYSFS.glob('video*')):
         try:
@@ -90,7 +94,9 @@ def discover_camera(model, override):
         except FileNotFoundError:
             continue
         device = Path('/dev') / entry.name
-        if model.casefold() in name.casefold() and index == '0' and device.is_char_device():
+        if index == '0' and any(alias.casefold() in name.casefold() for alias in names):
+            if not device.is_char_device():
+                continue
             candidates.append(device)
     if len(candidates) != 1:
         raise RuntimeError(
@@ -98,6 +104,38 @@ def discover_camera(model, override):
             'Select the camera explicitly with --camera1-device or --camera2-device.'
         )
     return candidates[0]
+
+
+def discover_optional_camera(primary_devices, override=None):
+    if override == 'off':
+        return None
+    if override:
+        resolved = discover_camera('', override)
+        if resolved in primary_devices:
+            raise RuntimeError('Camera 3 must be a separate capture device.')
+        return Path(override)
+
+    candidates = []
+    for entry in sorted(VIDEO_SYSFS.glob('video*')):
+        device = Path('/dev') / entry.name
+        if device in primary_devices or not device.is_char_device():
+            continue
+        usb_device = (entry / 'device').resolve().parent
+        if not any(re.fullmatch(r'usb\d+', part) for part in usb_device.parts):
+            continue
+        removable = usb_device / 'removable'
+        try:
+            if removable.is_file() and removable.read_text().strip() == 'fixed':
+                continue
+            if (entry / 'index').read_text().strip() == '0':
+                candidates.append(device)
+        except FileNotFoundError:
+            continue
+
+    if len(candidates) > 1:
+        print(f'Multiple extra USB cameras found: {", ".join(map(str, candidates))}. '
+              'Set OMX_CAMERA3_DEVICE to choose one.', file=sys.stderr)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def main():
@@ -119,11 +157,12 @@ def main():
         ]
         if cameras[0] == cameras[1]:
             raise RuntimeError('The fixed camera and gripper camera use the same device.')
+        camera3 = discover_optional_camera(cameras, os.environ.get('OMX_CAMERA3_DEVICE'))
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         print(f'OMX hardware detection failed: {error}', file=sys.stderr)
         return 1
 
-    print(*arms, *cameras, sep='\n')
+    print(*arms, *cameras, camera3 or '-', sep='\n')
     return 0
 
 
