@@ -22,3 +22,14 @@ colcon build --symlink-install --packages-up-to \
 ```
 
 호스트에 `ros-jazzy-usb-cam`과 압축 이미지 전송 플러그인이 필요하다. 호스트 셸에 `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`와 `ROS_DOMAIN_ID=3`을 내보내도록 설정한다. Docker의 `nvidia` 런타임은 NVIDIA Container Toolkit으로 설치 및 등록한다.
+
+## ACT 시작 프로필
+
+`Pingpong_ArUco_ACT_v01_030000_smooth` 체크포인트가 준비된 경우 프로젝트의 시작 프로필을 복사한다. 기존 프로필이 있으면 먼저 별도 파일로 보관한다.
+
+```bash
+cp ~/omx_ball_catch/config/waypoint_interpolation.json \
+  ~/physical_ai_tools/lerobot/outputs/train/Pingpong_ArUco_ACT_v01_030000_smooth/pretrained_model/
+```
+
+이 프로필은 학습 가중치를 그대로 사용하며, 시작 시 그리퍼 열림과 팔의 작은 반복 보정을 제어한다.
