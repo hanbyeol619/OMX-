@@ -227,7 +227,7 @@ index c180608..8772e2b 100644
  
          return action
 diff --git a/physical_ai_server/physical_ai_server/physical_ai_server.py b/physical_ai_server/physical_ai_server/physical_ai_server.py
-index f05e0cc..30b9582 100644
+index f05e0cc..238b877 100644
 --- a/physical_ai_server/physical_ai_server/physical_ai_server.py
 +++ b/physical_ai_server/physical_ai_server/physical_ai_server.py
 @@ -51,6 +51,7 @@ from physical_ai_server.communication.communicator import Communicator
@@ -254,23 +254,24 @@ index f05e0cc..30b9582 100644
  
          self.hf_cancel_on_progress = False
  
-@@ -95,6 +98,15 @@ class PhysicalAIServer(Node):
+@@ -95,6 +98,16 @@ class PhysicalAIServer(Node):
          self.training_status_timer = None
  
          self._init_core_components()
 +        self.throw_controller = None
++        self.throw_act_request = None
 +        self.leader_mode = False
 +        if os.environ.get('OMX_THROW_ENABLED') == '1':
 +            from physical_ai_server.throw_controller import ThrowController
 +
 +            self.throw_controller = ThrowController(
 +                self, self._stop_act_for_throw, lambda: self.on_inference,
-+                lambda: self.act_policy_started,
++                lambda: self.act_policy_started, self._prepare_act_recovery,
 +            )
  
          self._init_ros_publisher()
          self._init_ros_service()
-@@ -105,6 +117,9 @@ class PhysicalAIServer(Node):
+@@ -105,6 +118,9 @@ class PhysicalAIServer(Node):
  
          self.goal_repo_id = None
  
@@ -280,7 +281,7 @@ index f05e0cc..30b9582 100644
      def _init_core_components(self):
          self.communicator: Optional[Communicator] = None
          self.data_manager: Optional[DataManager] = None
-@@ -154,6 +169,12 @@ class PhysicalAIServer(Node):
+@@ -154,6 +170,12 @@ class PhysicalAIServer(Node):
          for service_name, service_type, callback in service_definitions:
              self.create_service(service_type, service_name, callback)
  
@@ -293,7 +294,7 @@ index f05e0cc..30b9582 100644
          self.get_logger().info('ROS services initialized successfully')
  
      def _setup_timer_callbacks(self):
-@@ -514,7 +535,111 @@ class PhysicalAIServer(Node):
+@@ -514,7 +536,126 @@ class PhysicalAIServer(Node):
              self.timer_manager.stop(timer_name=self.operation_mode)
              return
  
@@ -368,11 +369,26 @@ index f05e0cc..30b9582 100644
 +            task.user_id = 'jun'
 +            task.record_inference_mode = False
 +            request.command = SendCommand.Request.START_INFERENCE
-+            return self.user_interaction_callback(request, response)
++            result = self.user_interaction_callback(request, response)
++            if result.success:
++                self.throw_act_request = request
++            return result
 +        except (RuntimeError, OSError, ValueError) as exc:
 +            response.success = False
 +            response.message = str(exc)
 +            return response
++
++    def _prepare_act_recovery(self):
++        request = self.throw_act_request
++        if request is None or self.inference_manager.policy_path != request.task_info.policy_path:
++            return None
++
++        def restart():
++            response = self._start_throw_act(request, SendCommand.Response())
++            if not response.success:
++                raise RuntimeError(response.message)
++
++        return restart
 +
 +    def _stop_throw_act(self, request, response):
 +        try:
@@ -405,7 +421,7 @@ index f05e0cc..30b9582 100644
          error_msg = ''
          current_status = TaskStatus()
          camera_msgs, follower_msgs, _ = self.communicator.get_latest_data()
-@@ -534,6 +659,8 @@ class PhysicalAIServer(Node):
+@@ -534,6 +675,8 @@ class PhysicalAIServer(Node):
          except Exception as e:
              error_msg = f'Failed to convert messages: {str(e)}, please check the robot type again!'
              self.on_inference = False
@@ -414,7 +430,7 @@ index f05e0cc..30b9582 100644
              current_status.phase = TaskStatus.READY
              current_status.error = error_msg
              self.communicator.publish_status(status=current_status)
-@@ -541,12 +668,28 @@ class PhysicalAIServer(Node):
+@@ -541,12 +684,28 @@ class PhysicalAIServer(Node):
              self.timer_manager.stop(timer_name=self.operation_mode)
              return
  
@@ -448,7 +464,7 @@ index f05e0cc..30b9582 100644
              if not self.on_inference:
                  self.get_logger().info('Inference mode is not active')
                  current_status = self.data_manager.get_current_record_status()
-@@ -556,6 +699,14 @@ class PhysicalAIServer(Node):
+@@ -556,6 +715,14 @@ class PhysicalAIServer(Node):
                  self.timer_manager.stop(timer_name=self.operation_mode)
                  return
  
@@ -463,7 +479,7 @@ index f05e0cc..30b9582 100644
              action = self.inference_manager.predict(
                  images=camera_data,
                  state=follower_data,
-@@ -565,15 +716,19 @@ class PhysicalAIServer(Node):
+@@ -565,15 +732,19 @@ class PhysicalAIServer(Node):
              self.get_logger().info(
                  f'Action data: {action}')
  
@@ -491,7 +507,7 @@ index f05e0cc..30b9582 100644
              current_status = self.data_manager.get_current_record_status()
              current_status.phase = TaskStatus.INFERENCING
              self.communicator.publish_status(status=current_status)
-@@ -583,6 +738,8 @@ class PhysicalAIServer(Node):
+@@ -583,6 +754,8 @@ class PhysicalAIServer(Node):
              error_msg = f'Inference failed, please check : {str(e)}'
              self.on_recording = False
              self.on_inference = False
@@ -500,7 +516,7 @@ index f05e0cc..30b9582 100644
              current_status = self.data_manager.get_current_record_status()
              current_status.phase = TaskStatus.READY
              current_status.error = error_msg
-@@ -763,6 +920,16 @@ class PhysicalAIServer(Node):
+@@ -763,6 +936,16 @@ class PhysicalAIServer(Node):
  
      def user_interaction_callback(self, request, response):
          try:
@@ -517,7 +533,7 @@ index f05e0cc..30b9582 100644
              if request.command == SendCommand.Request.START_RECORD:
                  if self.on_recording:
                      self.get_logger().info('Restarting the recording.')
-@@ -787,6 +954,7 @@ class PhysicalAIServer(Node):
+@@ -787,6 +970,7 @@ class PhysicalAIServer(Node):
                  self.joint_topic_types = self.communicator.get_publisher_msg_types()
                  self.operation_mode = 'inference'
                  task_info = request.task_info
@@ -525,7 +541,7 @@ index f05e0cc..30b9582 100644
                  self.task_instruction = task_info.task_instruction
  
                  valid_result, result_message = self.inference_manager.validate_policy(
-@@ -798,11 +966,16 @@ class PhysicalAIServer(Node):
+@@ -798,11 +982,16 @@ class PhysicalAIServer(Node):
                      self.get_logger().error(response.message)
                      return response
  
@@ -542,7 +558,7 @@ index f05e0cc..30b9582 100644
                  self.on_inference = True
                  self.start_recording_time = time.perf_counter()
                  response.success = True
-@@ -814,10 +987,14 @@ class PhysicalAIServer(Node):
+@@ -814,10 +1003,14 @@ class PhysicalAIServer(Node):
                      response.message = 'Not currently recording'
                  else:
                      if request.command == SendCommand.Request.STOP:
@@ -560,7 +576,7 @@ index f05e0cc..30b9582 100644
  
                      elif request.command == SendCommand.Request.MOVE_TO_NEXT:
                          self.get_logger().info('Moving to next episode')
-@@ -1059,6 +1236,10 @@ class PhysicalAIServer(Node):
+@@ -1059,6 +1252,10 @@ class PhysicalAIServer(Node):
          return response
  
      def set_robot_type_callback(self, request, response):
@@ -721,7 +737,7 @@ index 0000000..08262e6
 +ENV OMX_THROW_ENABLED=1
 diff --git a/physical_ai_manager/omx-throw/index.html b/physical_ai_manager/omx-throw/index.html
 new file mode 100644
-index 0000000..d2c7b46
+index 0000000..91246e1
 --- /dev/null
 +++ b/physical_ai_manager/omx-throw/index.html
 @@ -0,0 +1,161 @@
@@ -733,7 +749,7 @@ index 0000000..d2c7b46
 +<title>OMX 투척 제어</title>
 +<link rel="stylesheet" href="panel.css?v=camera-preview-1">
 +<script src="swing-preview.js?v=2" defer></script>
-+<script src="panel.js?v=act-open-start-1" defer></script>
++<script src="panel.js?v=stalled-grasp-recovery-1" defer></script>
 +</head>
 +<body>
 +<main>
@@ -938,7 +954,7 @@ index 0000000..3dc6b8b
 +#grasp-reference-result.error,#grasp-angle-guide.error{color:#a51c32}
 diff --git a/physical_ai_manager/omx-throw/panel.js b/physical_ai_manager/omx-throw/panel.js
 new file mode 100644
-index 0000000..44e1fcb
+index 0000000..1334638
 --- /dev/null
 +++ b/physical_ai_manager/omx-throw/panel.js
 @@ -0,0 +1,574 @@
@@ -1101,7 +1117,7 @@ index 0000000..44e1fcb
 +        (!status.pose_save_unlocked || !status.joint_state_ready || status.act_running || status.auto_armed)) ||
 +      ((busy || motionPending) && command !== 'stop');
 +  }
-+  const autoEngaged = Boolean(status?.auto_armed || status?.auto_handoff);
++  const autoEngaged = Boolean(status?.auto_armed || status?.auto_handoff || status?.auto_recovery);
 +  const autoSelected = Boolean(status?.auto_selected || autoEngaged);
 +  const references = status?.grasp_references || [];
 +  element('throw-manual').setAttribute('aria-pressed', String(!autoSelected));
@@ -1116,7 +1132,7 @@ index 0000000..44e1fcb
 +    busy ? '현재 동작이 끝날 때까지 기다리세요.' : editing ? '변경한 설정을 저장하세요.' : '';
 +  const autoButton = element('throw-auto');
 +  autoButton.disabled = autoEngaged || Boolean(autoBlock);
-+  autoButton.textContent = status?.auto_handoff ? '제어권 전환 중'
++  autoButton.textContent = status?.auto_recovery ? '자동 재집기 중' : status?.auto_handoff ? '제어권 전환 중'
 +    : status?.auto_armed ? '자동 제어 대기 중' : '자동 제어 시작';
 +  autoButton.title = autoBlock;
 +  const autoText = status?.auto_message || 'ROS 연결 대기 중';
@@ -1402,7 +1418,7 @@ index 0000000..44e1fcb
 +  };
 +}
 +async function setAutoThrow(enable) {
-+  if (enable && !window.confirm('탁구공 파지가 확인되면 실물 투척합니다. 팔과 공의 이동 범위를 비웠습니까?')) return;
++  if (enable && !window.confirm('파지가 확인되면 실물 투척합니다. 닫힌 그리퍼로 같은 자세에서 30초간 파지가 확인되지 않으면 그리퍼를 열어 재집기를 한 번 시도합니다. 팔과 공의 이동 범위를 비웠습니까?')) return;
 +  autoRequestError = undefined;
 +  try {
 +    const response = await service('auto_grasp_throw', 'std_srvs/srv/SetBool', {data: enable});
@@ -1667,12 +1683,13 @@ index 0000000..7dfc449
 +        )
 diff --git a/physical_ai_server/physical_ai_server/throw_controller.py b/physical_ai_server/physical_ai_server/throw_controller.py
 new file mode 100644
-index 0000000..f192534
+index 0000000..a921b0b
 --- /dev/null
 +++ b/physical_ai_server/physical_ai_server/throw_controller.py
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,1028 @@
 +"""OMX-F taught-pose throw planning and ROS 2 action ownership."""
 +
++from collections.abc import Callable
 +from dataclasses import dataclass
 +import json
 +import math
@@ -1699,6 +1716,7 @@ index 0000000..f192534
 +
 +
 +JOINTS = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'gripper_joint_1')
++GRASP_RETRY_DELAY = 30.0
 +ACTION = '/arm_controller/follow_joint_trajectory'
 +ACT_TOPIC = '/leader/joint_trajectory'
 +TICK_RADIANS = math.pi / 2048
@@ -1834,6 +1852,16 @@ index 0000000..f192534
 +    release_command_at: float | None = None
 +
 +
++@dataclass
++class GraspRecovery:
++    restart: Callable[[], None]
++    restore_dry_run: bool
++    stage: str = 'wait'
++    start_angle: float = 0.0
++    target_angle: float = 0.0
++    opened_at: float = 0.0
++
++
 +def build_plan(current, mode, poses, settings, geometry):
 +    start = check_position(current, '동작 시작 자세')
 +    boundaries = []
@@ -1921,11 +1949,17 @@ index 0000000..f192534
 +class ThrowController:
 +    """Single-executor direct-control session integrated into Physical AI Server."""
 +
-+    def __init__(self, node, stop_act, act_running=lambda: False, act_ready=lambda: True):
++    def __init__(self, node, stop_act, act_running=lambda: False, act_ready=lambda: True,
++                 retry_act=lambda: None):
 +        self.node = node
 +        self.stop_act = stop_act
 +        self.act_running = act_running
 +        self.act_ready = act_ready
++        self.retry_act = retry_act
++        self.recovery = None
++        self.recovery_used = False
++        self.ambiguous_since = None
++        self.ambiguous_position = None
 +        self.leader_mode = False
 +        self.hardware_enabled = os.environ.get('OMX_THROW_ENABLE_HARDWARE') == '1'
 +        self.release_enabled = os.environ.get('OMX_THROW_ENABLE_RELEASE') == '1'
@@ -2006,7 +2040,7 @@ index 0000000..f192534
 +
 +    @property
 +    def busy(self):
-+        return self.plan is not None or self.queued_throw
++        return self.plan is not None or self.queued_throw or self.recovery is not None
 +
 +    def trigger(self, operation):
 +        def callback(_request, response):
@@ -2266,12 +2300,13 @@ index 0000000..f192534
 +        self.match_started_at = None
 +        self.match_angle = None
 +        self.checked_frame_at = None
++        self.ambiguous_since = self.ambiguous_position = None
 +
 +    def set_auto_throw(self, request, response):
 +        if not request.data:
 +            self.auto_selected = False
 +            self.disarm_auto()
-+            if self.queued_auto_throw:
++            if self.queued_auto_throw or self.recovery is not None:
 +                self.stop()
 +            response.success = True
 +            response.message = self.auto_message
@@ -2288,6 +2323,7 @@ index 0000000..f192534
 +            self.grasp_detector.check_references()
 +            self.disarm_auto('자동 투척 대기 · 파지 확인 시 1회 실행')
 +            self.auto_selected = True
++            self.recovery_used = False
 +            self.pose_save_unlocked = False
 +            self.auto_armed = True
 +            self.checked_frame_at = self.camera_frame[0]
@@ -2319,6 +2355,7 @@ index 0000000..f192534
 +        if self.camera_frame is None or now - self.camera_frame[0] > .5:
 +            self.match_started_at = self.match_angle = None
 +            self.match_count = 0
++            self.ambiguous_since = self.ambiguous_position = None
 +            self.auto_message = '자동 투척 대기 · 그리퍼 카메라의 새 프레임을 기다립니다.'
 +            return
 +        frame_at = self.camera_frame[0]
@@ -2329,15 +2366,23 @@ index 0000000..f192534
 +            if not self.joint_state_ready():
 +                self.match_started_at = self.match_angle = None
 +                self.match_count = 0
++                self.ambiguous_since = self.ambiguous_position = None
 +                self.auto_message = '자동 투척 대기 · 최신 관절값을 받지 못했습니다.'
 +                return
 +            angle = float(self.state[1][5])
-+            matches, detail = self.grasp_detector.evaluate(self.camera_frame[1], angle)
++            matches, retry_candidate, detail = self.grasp_detector.classify(self.camera_frame[1], angle)
 +            if not matches:
 +                self.match_started_at = self.match_angle = None
 +                self.match_count = 0
 +                self.auto_message = f'파지 미확인 · {detail}'
++                held_angle = self.grasp_detector.references['held'][1]
++                closed_near_reference = (
++                    abs(angle - held_angle) <= .10 and
++                    self.settings['open_position'] - angle >= .10
++                )
++                self.watch_recovery_candidate(frame_at, retry_candidate or closed_near_reference)
 +                return
++            self.ambiguous_since = self.ambiguous_position = None
 +            if self.match_angle is None or abs(angle - self.match_angle) > .03:
 +                self.match_started_at = frame_at
 +                self.match_angle = angle
@@ -2351,6 +2396,76 @@ index 0000000..f192534
 +                self.auto_message = '카메라 파지 확인 · 자동 투척으로 전환'
 +        except (OSError, ValueError, RuntimeError) as error:
 +            self.disarm_auto(f'자동 투척 해제 · {error}')
++
++    def watch_recovery_candidate(self, frame_at, retry_candidate):
++        if not retry_candidate or self.recovery_used or self.arm_speed is None or self.arm_speed > .12:
++            self.ambiguous_since = self.ambiguous_position = None
++            return
++        current = self.state[1]
++        drift = np.abs(current - self.ambiguous_position) if self.ambiguous_position is not None else None
++        if drift is None or np.max(drift[:5]) > .06 or drift[5] > .04:
++            self.ambiguous_since, self.ambiguous_position = frame_at, current.copy()
++        remaining = GRASP_RETRY_DELAY - (frame_at - self.ambiguous_since)
++        if remaining > 0:
++            self.auto_message += f' · 동일 상태 지속 시 재집기까지 {math.ceil(remaining)}초'
++            return
++
++        restart = self.retry_act()
++        if restart is None or self.geometry is None or not self.client.server_is_ready():
++            raise RuntimeError('그리퍼 제어 또는 동일 ACT 모델 재시작이 준비되지 않았습니다.')
++        current = self.measured()
++        if self.settings['open_position'] - current[5] <= .06:
++            raise RuntimeError('공이 빠질 수 있도록 그리퍼 열림 목표를 다시 교시하세요.')
++        build_plan(current, 'open', self.poses, self.settings | {'speed': .25}, self.geometry)
++        self.claim()
++        self.recovery = GraspRecovery(restart, self.dry_run)
++        self.phase = 'HANDOFF'
++        self.auto_message = '파지 판정 정체 · ACT 중지, 팔 정지 대기'
++
++    def advance_recovery(self, now):
++        recovery = self.recovery
++        if recovery.stage == 'opening':
++            return
++        if (not self.joint_state_ready() or self.external_publishers() or
++                self.camera_frame is None or now - self.camera_frame[0] > .5):
++            self.finish('재집기 취소 · 카메라, 관절 상태 또는 제어권을 확인하세요.')
++            return
++        elapsed = now - (self.handoff_at if recovery.stage == 'wait' else recovery.opened_at)
++        if elapsed >= 3:
++            self.finish(f'재집기 취소 · 팔 정지 또는 개방 미확인. 현재 그리퍼 {self.state[1][5]:.3f} rad.')
++            return
++        if self.action_busy or self.arm_speed is None or self.arm_speed > .12:
++            return
++        if recovery.stage == 'wait' and elapsed >= .55:
++            recovery.start_angle = float(self.state[1][5])
++            recovery.target_angle = self.settings['open_position']
++            if recovery.target_angle - recovery.start_angle <= .06:
++                self.finish('재집기 취소 · 그리퍼 열림 목표까지 이동 여유가 부족합니다.')
++                return
++            self.recovery = None
++            self.dry_run = False
++            try:
++                self.run('open')
++            except (RuntimeError, ValueError, OSError) as error:
++                self.dry_run = recovery.restore_dry_run
++                self.finish(f'재집기 취소 · {error}')
++                return
++            recovery.stage = 'opening'
++            self.recovery = recovery
++            self.auto_message = '팔 정지 · 그리퍼 개방 중'
++        elif (recovery.stage == 'hold' and elapsed >= .65 and
++              self.state[1][5] - recovery.start_angle >= .06 and
++              abs(self.state[1][5] - recovery.target_angle) <= .07):
++            self.recovery = None
++            self.dry_run = recovery.restore_dry_run
++            try:
++                self.give_back()
++                recovery.restart()
++            except (RuntimeError, ValueError, OSError) as error:
++                self.finish(f'재집기 실패 · {error}')
++                return
++            self.recovery_used = self.auto_armed = True
++            self.auto_message = '그리퍼 개방 확인 · 같은 ACT 추론으로 재집기 시작'
 +
 +    def claim_and_throw(self):
 +        if not self.hardware_enabled or not self.release_enabled:
@@ -2469,7 +2584,19 @@ index 0000000..f192534
 +
 +    def goal_finished(self, future):
 +        try:
-+            result = future.result().result
++            completed = future.result()
++            result = completed.result
++            recovery = self.recovery
++            if recovery is not None:
++                if (completed.status == GoalStatus.STATUS_SUCCEEDED and
++                        result.error_code == FollowJointTrajectory.Result.SUCCESSFUL and not self.cancelled):
++                    self.finish('재집기 · 개방 명령 종료, 실측 확인 중')
++                    recovery.stage = 'hold'
++                    recovery.opened_at = time.monotonic()
++                    self.recovery = recovery
++                else:
++                    self.finish('재집기 취소 · 그리퍼 개방이 완료되지 않았습니다.')
++                return
 +            message = 'Controller finished the trajectory.' if (
 +                result.error_code == FollowJointTrajectory.Result.SUCCESSFUL and not self.cancelled
 +            ) else f'Trajectory stopped: {result.error_string or result.error_code}'
@@ -2482,6 +2609,13 @@ index 0000000..f192534
 +            self.finish(f'Trajectory result unavailable: {error}')
 +
 +    def finish(self, message):
++        if self.recovery is not None:
++            self.dry_run = self.recovery.restore_dry_run
++            self.recovery = None
++            if not message.startswith('재집기'):
++                message = f'재집기 실패 · {message}'
++        if message.startswith('재집기'):
++            self.auto_message = message
 +        self.queued_auto_throw = False
 +        self.plan = self.handle = self.motion_start = self.pending_since = None
 +        self.measure_start = self.measure_position = None
@@ -2493,6 +2627,8 @@ index 0000000..f192534
 +            self.watch_auto_grasp(time.monotonic())
 +        if self.queued_throw:
 +            self.advance_queued_throw(time.monotonic())
++        if self.recovery is not None:
++            self.advance_recovery(time.monotonic())
 +        if self.plan is None:
 +            return
 +        now = time.monotonic()
@@ -2516,6 +2652,9 @@ index 0000000..f192534
 +        was_auto_armed = self.auto_armed
 +        if was_auto_armed:
 +            self.disarm_auto('자동 투척 대기 취소')
++        if self.recovery is not None and self.plan is None:
++            self.finish('재집기를 취소했습니다.')
++            return self.message
 +        if self.queued_throw:
 +            self.queued_throw = False
 +            self.finish('투척 대기를 취소했습니다. 그리퍼는 현재 위치를 유지합니다.')
@@ -2560,6 +2699,7 @@ index 0000000..f192534
 +            'pose_save_unlocked': self.pose_save_unlocked,
 +            'auto_selected': self.auto_selected,
 +            'auto_armed': self.auto_armed,
++            'auto_recovery': self.recovery is not None,
 +            'auto_message': self.auto_message, 'auto_handoff': self.queued_auto_throw,
 +            'grasp_references': list(self.grasp_detector.references),
 +            'grasp_reference_angles': {
@@ -2716,10 +2856,10 @@ index 0000000..6ea207d
 +})();
 diff --git a/physical_ai_server/physical_ai_server/grasp_detection.py b/physical_ai_server/physical_ai_server/grasp_detection.py
 new file mode 100644
-index 0000000..66dd35f
+index 0000000..f154b46
 --- /dev/null
 +++ b/physical_ai_server/physical_ai_server/grasp_detection.py
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,104 @@
 +"""Reference-image validation for the OMX wrist camera grasp region."""
 +
 +import os
@@ -2800,7 +2940,7 @@ index 0000000..66dd35f
 +        close_match = held <= .14 and held + .025 < empty and held < .65 * empty
 +        return close_match or cls.distinct_match(held, empty)
 +
-+    def evaluate(self, data, angle):
++    def classify(self, data, angle):
 +        held, held_angle = self.references['held']
 +        image = self.crop(data)
 +        positive = self.distance(image, held)
@@ -2814,6 +2954,12 @@ index 0000000..66dd35f
 +            f'그리퍼 {angle:.3f}, 기준 {held_angle:.3f} rad '
 +            f'(차이 {angle_error:.3f} / 허용 {tolerance:.3f})'
 +        )
++        retry_candidate = (not matches and angle_error <= .10
++                           and positive <= .28 and negative - positive >= .10)
++        return matches, retry_candidate, detail
++
++    def evaluate(self, data, angle):
++        matches, _, detail = self.classify(data, angle)
 +        return matches, detail
 +
 +    def matches(self, data, angle):
