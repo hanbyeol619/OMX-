@@ -45,12 +45,12 @@ export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-3}"
 hardware=$(/usr/bin/python3 "$project_dir/omx_ball_catch/discover_hardware.py" "${discovery_args[@]}" "$@")
 mapfile -t devices <<< "$hardware"
-if [[ "${#devices[@]}" -ne 4 ]]; then
+if [[ "${#devices[@]}" -ne 5 ]]; then
     printf '%s\n' 'OMX hardware detection did not return the expected arm and camera fields.' >&2
     exit 1
 fi
 
-printf 'OMX-F: %s\nOMX-L: %s\nFixed camera: %s\nGripper camera: %s\n' "${devices[@]}"
+printf 'OMX-F: %s\nOMX-L: %s\nFixed camera: %s\nGripper camera: %s\nAdditional camera: %s\n' "${devices[@]}"
 if [[ "$detect_only" == true ]]; then
     exit 0
 fi
@@ -79,7 +79,13 @@ if [[ "$wrist_first" == true ]]; then
         "$camera1_device" "$camera2_device"
 fi
 
+camera3_device=${devices[4]}
+if [[ "$camera3_device" == - ]]; then
+    camera3_device=
+fi
+
 exec ros2 launch open_manipulator_bringup omx_ai.launch.py \
     "follower_port:=${devices[0]}" "leader_port:=${devices[1]}" \
     "camera1_device:=$camera1_device" "camera2_device:=$camera2_device" \
+    "camera3_device:=$camera3_device" \
     "${launch_args[@]}"
