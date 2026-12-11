@@ -6,3 +6,4 @@ ROS 2 Jazzy와 Physical AI Tools를 사용한 OMX 탁구공 프로젝트입니�
 - [OMX 제어 UI 실행 가이드 PDF](omx_ball_catch/docs/OMX-Control-UI-Guide.pdf)
 - [실물 탁구공 투척 절차](omx_ball_catch/docs/REAL_THROW.md)
 - [업스트림 패치 적용](omx_ball_catch/omx-github-handoff/README.md)
+- [OMX 컵 옮기기 (ACT)](omx_cup_placement/README.md)
