@@ -22,6 +22,7 @@ OMX-/
 ├── README.md                  ← 지금 보는 안내
 ├── docs/
 │   └── OMX-Run-Guide.pdf      ← 실행 가이드 (명령, 패널 순서, 파일 위치)
+├── CLAUDE.md                  ← 터미널 Claude가 자동으로 읽는 프로젝트 안내
 ├── omx_ball_catch/            ← PC의 ~/omx_ball_catch 그대로. 실행에 직접 쓰임
 │   ├── start_omx.sh, panel_bringup.py, omx_ball_catch/discover_hardware.py
 │   ├── config/waypoint_interpolation.json
