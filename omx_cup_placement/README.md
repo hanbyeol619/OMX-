@@ -69,6 +69,39 @@ OMX-F가 작업대 위의 컵을 집어 아루코 마커 위에 내려놓는다.
 <!-- 시연 영상을 media/demo.gif로 올린 뒤 아래 줄의 주석을 푼다. -->
 <!-- ![컵 옮기기 시연](media/demo.gif) -->
 
+## 던지기 OMX 연동
+
+컵 OMX가 컵을 옮기고 홈 자세로 돌아오면 던지기 OMX에 신호를 보내 공을 던지게 한다. [cup_done_trigger.py](cup_done_trigger.py)가 이 역할을 한다.
+
+### 동작 방식
+
+1. 컵 OMX의 `/joint_states`를 읽는다.
+2. 그리퍼가 닫힘(컵 잡기) → 다시 열림(컵 놓기) → 팔이 홈 자세에서 2초 정지 순서가 모두 확인되면 완료로 본다. 시작할 때 홈 자세에 있는 것만으로는 신호를 보내지 않는다.
+3. 던지기 OMX PC의 rosbridge(9090 포트)로 `/omx_throw/claim_and_throw`를 한 번 호출한다. 투척 패널의 던지기 버튼이 쓰는 것과 같은 서비스다.
+
+두 OMX가 같은 `/joint_states` 이름을 쓰므로 ROS 도메인을 합치지 않고, rosbridge 웹소켓으로 서비스만 호출한다. 추가 패키지 없이 Python 표준 라이브러리와 `rclpy`만 쓴다.
+
+### 실행 순서
+
+컵 OMX PC에서 ROS 2가 잡힌 환경(예: `physical_ai_server` 컨테이너 안)에서 실행한다.
+
+```bash
+# 1) 컵 OMX를 홈 자세, 그리퍼 열림 상태로 두고 기준값 저장
+python3 cup_done_trigger.py --calibrate
+
+# 2) 던지지 않고 감지만 확인
+python3 cup_done_trigger.py --dry-run --verbose
+
+# 3) 실제 연동 (던지기 OMX PC의 IP 지정)
+python3 cup_done_trigger.py --throw-host 192.168.0.20
+```
+
+- 두 PC는 같은 네트워크에 있어야 하고, 컵 OMX PC에서 `nc -zv <던지기PC IP> 9090`이 성공해야 한다.
+- 던지기 OMX는 공을 잡은 상태로 대기해야 한다. 투척 패널의 자동 모드는 파지 후 바로 던지므로 수동 모드로 둔다.
+- 기본은 한 번 보내고 끝난다. 계속 반복하려면 `--loop`를 붙인다.
+- 감지가 잘 안 되면 `--verbose`로 관절값을 보고 `--grip-delta`(그리퍼 변화 기준, 기본 0.15 rad), `--home-tol`(홈 허용 오차, 기본 0.12 rad), `--hold`(정지 시간, 기본 2초)를 조정한다.
+- 기준값은 `cup_done_config.json`에 저장되며 PC마다 다르므로 저장소에 넣지 않는다.
+
 ## 진행하며 확인한 점
 
 - 학습 도중 10000스텝 체크포인트로 추론을 돌리자 팔로워가 심하게 떨렸다. 학습과 추론이 GPU를 함께 쓰면서 동작 계산이 늦어진 것이 원인으로 보인다. 학습을 마친 뒤 추론해야 한다.
