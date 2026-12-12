@@ -2,7 +2,9 @@
 """컵 옮기기 OMX가 동작을 마치면 던지기 OMX에 투척 신호를 보낸다.
 
 컵 OMX의 /joint_states를 보고 "컵 잡기 → 놓기 → 홈 자세 복귀"가 끝났는지 판단한다.
-끝나면 던지기 OMX 쪽 rosbridge(기본 9090 포트)로 /omx_throw/claim_and_throw를 한 번 호출한다.
+끝나면 던지기 OMX 쪽 rosbridge(기본 9090 포트)로 /omx_throw/cup_done을 호출한다.
+던지기 OMX가 자동 모드라면 공을 잡은 채 이 신호를 기다렸다가 던진다 (OMX_THROW_WAIT_CUP=1).
+던지기 쪽이 아직 받을 준비가 안 됐으면 --retry-timeout 동안 다시 보낸다.
 
   # 1) 홈 자세 기록: 컵 OMX를 홈 자세에 두고 그리퍼를 연 상태에서 실행
   python3 cup_done_trigger.py --calibrate
@@ -188,8 +190,12 @@ def parse_args():
     parser.add_argument('--joint-topic', default='/joint_states')
     parser.add_argument('--throw-host', help='던지기 OMX PC의 IP 주소')
     parser.add_argument('--throw-port', type=int, default=9090)
-    parser.add_argument('--throw-path', default='/', help='nginx 경유 시 /omx-rosbridge, 포트 80')
-    parser.add_argument('--service', default='/omx_throw/claim_and_throw')
+    parser.add_argument('--throw-path', default='/')
+    parser.add_argument('--service', default='/omx_throw/cup_done',
+                        help='수동 모드에서 바로 던지려면 /omx_throw/claim_and_throw')
+    parser.add_argument('--retry-timeout', type=float, default=600.0,
+                        help='던지기 쪽이 준비될 때까지 다시 보낼 최대 시간(초). 0이면 무제한')
+    parser.add_argument('--retry-interval', type=float, default=3.0)
     parser.add_argument('--dry-run', action='store_true', help='신호를 보내지 않고 출력만 한다')
     parser.add_argument('--loop', action='store_true', help='한 번 보낸 뒤 다음 컵 옮기기를 다시 기다린다')
     parser.add_argument('--grip-delta', type=float, default=0.15)
@@ -282,19 +288,42 @@ def watch(node, rclpy, samples, args):
                 print('다음 컵 잡기를 기다립니다.')
 
 
+# 던지기 쪽이 아직 받을 준비가 안 된 경우. 이 거절은 기다렸다가 다시 보낸다.
+NOT_READY = ('자동 제어가 시작되지 않았습니다', '컵 신호 대기가 꺼져 있습니다',
+             '공을 잡았을 때 실행하세요')
+
+
 def send_signal(args):
     if args.dry_run:
         print(f'[dry-run] {args.service} 호출을 건너뜁니다.')
-        return
+        return True
     target = f'{args.throw_host}:{args.throw_port}{args.throw_path}'
     print(f'던지기 신호 전송: {target} {args.service}')
-    with RosbridgeClient(args.throw_host, args.throw_port, args.throw_path) as client:
-        response = client.call_service(args.service)
-    values = response.get('values') or {}
-    if response.get('result') and values.get('success', True):
-        print('던지기 OMX 응답:', values.get('message', '성공'))
-    else:
-        print('던지기 OMX가 거절했습니다:', values.get('message') or response)
+    deadline = None if args.retry_timeout <= 0 else time.monotonic() + args.retry_timeout
+    last_reason = None
+    while True:
+        try:
+            with RosbridgeClient(args.throw_host, args.throw_port, args.throw_path) as client:
+                response = client.call_service(args.service)
+            values = response.get('values') or {}
+            message = values.get('message') or ''
+            if response.get('result') and values.get('success', True):
+                print('던지기 OMX 응답:', message or '성공')
+                return True
+            if not any(text in message for text in NOT_READY):
+                print('던지기 OMX가 거절했습니다 (다시 보내지 않음):', message or response)
+                return False
+            reason = f'던지기 쪽 준비 안 됨: {message}'
+        except (OSError, ConnectionError, TimeoutError, ValueError) as error:
+            reason = f'연결 실패: {error}'
+        if deadline is not None and time.monotonic() >= deadline:
+            print(f'{args.retry_timeout:.0f}초 동안 신호를 전달하지 못했습니다. 마지막 이유: {reason}')
+            return False
+        if reason != last_reason:
+            limit = '무제한' if deadline is None else f'최대 {deadline - time.monotonic():.0f}초 더'
+            print(f'{reason} · {args.retry_interval:g}초마다 다시 보냅니다 ({limit}). 중단: Ctrl+C')
+            last_reason = reason
+        time.sleep(args.retry_interval)
 
 
 if __name__ == '__main__':
