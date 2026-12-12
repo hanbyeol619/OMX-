@@ -5,7 +5,17 @@
 - [빠른 시작 PDF](OMX-Quick-Start.pdf) — 한 터미널에서 OMX, 카메라, Physical AI Manager 실행.
 - `omx-launch.patch` — OpenMANIPULATOR의 통합 Launch, 자동 dialout 접근 및 USB 시리얼 경로, 카메라 재연결, 높은 시작 자세.
 - `physical-ai-fastdds.patch` — Physical AI Tools 서버의 Fast DDS / 도메인 3 / UDPv4 설정과 브라우저 시작 스크립트 및 두 카메라 녹화 설정과 투척 패널·서버.
+- `omx-optimize.patch` — `physical-ai-fastdds.patch`를 이미 적용한 저장소에 덧붙이는 최적화 변경분. 투척 궤적 계산과 스윙 시뮬레이션을 배열 연산으로 바꾸고 판정 기준값에 이름을 붙였다. 동작과 메시지는 그대로다. `physical-ai-fastdds.patch`에는 이미 반영돼 있으므로 새로 설치할 때는 적용하지 않는다.
 - `omx_read_joint1.py` — OMX 구동을 종료한 뒤 DYNAMIXEL 오류, 전압, 토크, 위치를 읽는 스크립트.
+
+### 기존 설치에 최적화 변경분 적용
+
+```bash
+git -C ~/physical_ai_tools apply --check ~/omx_ball_catch/omx-github-handoff/omx-optimize.patch
+git -C ~/physical_ai_tools apply ~/omx_ball_catch/omx-github-handoff/omx-optimize.patch
+```
+
+`--check`가 실패하면 로컬 파일이 패치 기준과 다르다는 뜻이므로 적용하지 않는다. 서버 컨테이너는 호스트의 `~/physical_ai_tools`를 마운트해 그 소스를 바로 실행하므로, 적용 후 이미지 재빌드 없이 기존 매니저를 종료하고 `start_omx_manager.sh`를 다시 실행하면 된다.
 
 ## 원본 저장소에 적용
 
